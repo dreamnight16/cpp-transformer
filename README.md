@@ -1,0 +1,131 @@
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md)
+
+---
+
+# cpp-transformer
+
+A decoder-only Transformer implemented from scratch in C++20, small enough to read in one sitting and checked numerically against PyTorch.
+
+The project exists to make the mechanics of a GPT-style model explicit: strided tensors, attention with a causal mask, layer normalization, GELU, greedy decoding, and a key/value cache. There is no deep learning framework underneath. The current release covers inference; training is not implemented yet.
+
+## Status
+
+| Area | State |
+|------|-------|
+| Tensor, strided views, basic ops | Implemented, compared against PyTorch fixtures |
+| Tiny GPT forward pass | Implemented, compared layer by layer |
+| KV cache and incremental decoding | Implemented, checked against full-sequence forward |
+| Greedy generation | Implemented |
+| Character tokenizer | Implemented |
+| Autograd and training | Not implemented |
+| SIMD, BLAS, CUDA | Not implemented |
+| Quantization | Not implemented |
+
+The checked-in weights are randomly initialized. Generation therefore produces arbitrary text; it demonstrates the pipeline, not language quality.
+
+## What is implemented
+
+- **Tensor** with shape, strides, storage offset, shared ownership, and views from `reshape`, `transpose`, and `slice`.
+- **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
+- **Model**: 2-layer decoder-only Transformer, pre-layer-norm blocks, learned position embeddings, 2 attention heads, GELU feed-forward network, untied output head.
+- **Inference**: full-sequence forward, KV-cache decoding, greedy generation.
+- **Serialization**: CTF1 weight files and a small character-level vocabulary.
+- **CLI**: model inspection, generation, and a micro benchmark.
+- **Tests**: 26 tests, including PyTorch reference comparisons for operators and intermediate model activations.
+
+The default geometry is deliberately small: vocabulary 64, context 32, 2 layers, 2 heads, 32 embedding dimensions, 16 dimensions per head. The whole model has 30,656 parameters.
+
+## Quick start
+
+Requirements: CMake 3.20 or newer and a C++20 compiler. Ninja is optional.
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+On Windows with MSYS2 UCRT64, point CMake at the compiler explicitly if it is not on `PATH`:
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_CXX_COMPILER=C:/path/to/msys64/ucrt64/bin/g++.exe
+cmake --build build
+.\build\ct_tests.exe
+```
+
+### Inspect the model
+
+```bash
+./build/ct_cli info data/tiny.ctf
+```
+
+```
+vocab_size 64
+block_size 32
+n_layer 2
+n_head 2
+n_embd 32
+parameters 30656
+```
+
+### Generate
+
+```bash
+./build/ct_cli generate data/tiny.ctf data/vocab.txt "Hello" 8
+```
+
+Example run with the random weights:
+
+```
+tokens: 33 4 11 11 14 11 20 58 7 40 14 33 4
+text: Hellolu6hOoHe
+```
+
+### Benchmark
+
+```bash
+./build/ct_cli bench data/tiny.ctf 20
+```
+
+The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate. On an AMD Ryzen 9 9955HX3D with GCC 15.1.0 and `-O3`, one run measured 3.0 GFLOP/s and about 80k tokens/s for the tiny model. These numbers describe a naive scalar implementation, not a tuned kernel; see `docs/numerics.md` for the full environment and method.
+
+## Numerical verification
+
+The PyTorch reference lives in `tools/export_reference.py` and is written independently of the C++ implementation. It produces:
+
+- `data/tiny.ctf` — random weights with a fixed seed.
+- `data/golden/tiny.ctf` — embedding, first-block QKV, attention output, both block outputs, final norm, full-sequence logits, and token-by-token cache logits.
+- `data/golden/ops.ctf` — fixtures for matmul, softmax, layer norm, GELU, linear, and cross entropy.
+
+The fixtures are checked in, so the C++ tests do not require PyTorch. To regenerate them:
+
+```bash
+python -m pip install torch
+python tools/export_reference.py
+```
+
+The reference implementation also checks its own full-sequence result against token-by-token KV-cache decoding; the two differ by less than `1e-7`. C++ tolerances are listed in `docs/numerics.md`.
+
+## Layout
+
+```
+include/ct/        public headers
+src/               tensor, operators, file format, tokenizer, model
+tests/             test harness and numerical comparisons
+tools/             CLI and PyTorch reference exporter
+data/              vocabulary, weights, golden tensors
+docs/              architecture, numeric checks, file format, reading path
+```
+
+## Known limitations
+
+- CPU only, scalar loops, no threading in the model path.
+- No autograd, optimizer, or training loop. The project does not claim to be a training framework.
+- Character-level tokenizer only; there is no BPE or SentencePiece integration.
+- One architecture variant. Layer norm placement, position encoding, and activation are fixed and documented in `docs/architecture.md`.
+- The benchmark is a smoke test, not a CPU performance study.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

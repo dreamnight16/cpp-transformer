@@ -1,0 +1,31 @@
+#pragma once
+
+#include "ct/tensor.h"
+
+#include <vector>
+
+namespace ct {
+
+// Matrix multiplication for 2D tensors and for 3D tensors sharing a batch
+// dimension: [M, K] x [K, N] -> [M, N], [B, M, K] x [B, K, N] -> [B, M, N].
+// Both operands may be non-contiguous views.
+Tensor matmul(const Tensor& a, const Tensor& b);
+
+Tensor add(const Tensor& a, const Tensor& b);
+
+Tensor gelu(const Tensor& x);
+
+// Softmax over one axis. The output is contiguous and has the input shape.
+Tensor softmax(const Tensor& x, int64_t axis = -1);
+
+// Layer normalization over the last axis with biased variance. x has shape
+// [..., D]; weight and bias are contiguous [D] tensors.
+Tensor layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps = 1e-5f);
+
+// y[..., o] = sum_i x[..., i] * weight[o, i] + bias[o]
+Tensor linear(const Tensor& x, const Tensor& weight, const Tensor& bias);
+
+// Mean cross entropy for logits [N, V] and integer targets [N].
+float cross_entropy(const Tensor& logits, const std::vector<int64_t>& targets);
+
+}  // namespace ct

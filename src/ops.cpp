@@ -1,0 +1,259 @@
+#include "ct/ops.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ct {
+namespace {
+
+int64_t flat_offset(const Tensor& t, int64_t flat) {
+  int64_t rem = flat;
+  int64_t off = 0;
+  for (int64_t d = t.rank() - 1; d >= 0; --d) {
+    const int64_t extent = t.dim(d);
+    const int64_t idx = extent == 0 ? 0 : rem % extent;
+    if (extent != 0) rem /= extent;
+    off += idx * t.strides()[static_cast<size_t>(d)];
+  }
+  return off;
+}
+
+void require_contiguous(const Tensor& t, const char* op) {
+  if (!t.is_contiguous()) throw std::invalid_argument(std::string(op) + ": tensor must be contiguous");
+}
+
+}  // namespace
+
+Tensor matmul(const Tensor& a, const Tensor& b) {
+  if (a.rank() == 2 && b.rank() == 2) {
+    const int64_t m = a.dim(0);
+    const int64_t k = a.dim(1);
+    const int64_t k2 = b.dim(0);
+    const int64_t n = b.dim(1);
+    if (k != k2) throw std::invalid_argument("matmul: inner dimensions do not match");
+    Tensor out = Tensor::zeros({m, n});
+    const float* pa = a.data();
+    const float* pb = b.data();
+    float* po = out.data();
+    const int64_t a0 = a.strides()[0];
+    const int64_t a1 = a.strides()[1];
+    const int64_t b0 = b.strides()[0];
+    const int64_t b1 = b.strides()[1];
+    for (int64_t i = 0; i < m; ++i) {
+      for (int64_t j = 0; j < n; ++j) {
+        float acc = 0.0f;
+        for (int64_t p = 0; p < k; ++p) acc += pa[i * a0 + p * a1] * pb[p * b0 + j * b1];
+        po[i * n + j] = acc;
+      }
+    }
+    return out;
+  }
+  if (a.rank() == 3 && b.rank() == 3) {
+    const int64_t batch = a.dim(0);
+    const int64_t m = a.dim(1);
+    const int64_t k = a.dim(2);
+    if (b.dim(0) != batch || b.dim(1) != k) {
+      throw std::invalid_argument("matmul: batched shapes do not match");
+    }
+    const int64_t n = b.dim(2);
+    Tensor out = Tensor::zeros({batch, m, n});
+    const int64_t a0 = a.strides()[0], a1 = a.strides()[1], a2 = a.strides()[2];
+    const int64_t b0 = b.strides()[0], b1 = b.strides()[1], b2 = b.strides()[2];
+    const float* pa = a.data();
+    const float* pb = b.data();
+    float* po = out.data();
+    for (int64_t bi = 0; bi < batch; ++bi) {
+      for (int64_t i = 0; i < m; ++i) {
+        for (int64_t j = 0; j < n; ++j) {
+          float acc = 0.0f;
+          for (int64_t p = 0; p < k; ++p) {
+            acc += pa[bi * a0 + i * a1 + p * a2] * pb[bi * b0 + p * b1 + j * b2];
+          }
+          po[(bi * m + i) * n + j] = acc;
+        }
+      }
+    }
+    return out;
+  }
+  throw std::invalid_argument("matmul: expected two 2D tensors or two 3D tensors");
+}
+
+Tensor add(const Tensor& a, const Tensor& b) {
+  if (a.shape() != b.shape()) throw std::invalid_argument("add: shapes must match");
+  Tensor out = Tensor::zeros(a.shape());
+  const int64_t total = a.size();
+  for (int64_t i = 0; i < total; ++i) {
+    out.data()[i] = a.data()[flat_offset(a, i)] + b.data()[flat_offset(b, i)];
+  }
+  return out;
+}
+
+Tensor gelu(const Tensor& x) {
+  constexpr float kInvSqrt2 = 0.70710678118654752440f;
+  Tensor out = Tensor::zeros(x.shape());
+  const int64_t total = x.size();
+  for (int64_t i = 0; i < total; ++i) {
+    const float v = x.data()[flat_offset(x, i)];
+    out.data()[i] = 0.5f * v * (1.0f + std::erf(v * kInvSqrt2));
+  }
+  return out;
+}
+
+Tensor softmax(const Tensor& x, int64_t axis) {
+  if (axis < 0) axis += x.rank();
+  if (axis < 0 || axis >= x.rank()) throw std::out_of_range("softmax: axis out of range");
+  const int64_t n = x.dim(axis);
+  if (n == 0) throw std::invalid_argument("softmax: axis has zero length");
+
+  int64_t outer = 1;
+  for (int64_t d = 0; d < axis; ++d) outer *= x.dim(d);
+  int64_t inner = 1;
+  for (int64_t d = axis + 1; d < x.rank(); ++d) inner *= x.dim(d);
+
+  Tensor out = Tensor::zeros(x.shape());
+  std::vector<int64_t> index(static_cast<size_t>(x.rank()), 0);
+  const float* px = x.data();
+  float* po = out.data();
+  for (int64_t o = 0; o < outer; ++o) {
+    int64_t rem = o;
+    for (int64_t d = axis - 1; d >= 0; --d) {
+      index[static_cast<size_t>(d)] = rem % x.dim(d);
+      rem /= x.dim(d);
+    }
+    for (int64_t in = 0; in < inner; ++in) {
+      rem = in;
+      for (int64_t d = x.rank() - 1; d > axis; --d) {
+        index[static_cast<size_t>(d)] = rem % x.dim(d);
+        rem /= x.dim(d);
+      }
+      int64_t base = 0;
+      for (int64_t d = 0; d < x.rank(); ++d) {
+        if (d != axis) base += index[static_cast<size_t>(d)] * x.strides()[static_cast<size_t>(d)];
+      }
+      const float* row = px + base;
+      const int64_t stride = x.strides()[static_cast<size_t>(axis)];
+      float max_value = -std::numeric_limits<float>::infinity();
+      for (int64_t j = 0; j < n; ++j) max_value = std::max(max_value, row[j * stride]);
+      float sum = 0.0f;
+      for (int64_t j = 0; j < n; ++j) sum += std::exp(row[j * stride] - max_value);
+      float* out_row = po + (o * inner + in) * n;
+      for (int64_t j = 0; j < n; ++j) out_row[j] = std::exp(row[j * stride] - max_value) / sum;
+    }
+  }
+  return out;
+}
+
+Tensor layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps) {
+  if (x.rank() < 2) throw std::invalid_argument("layer_norm: x must have rank >= 2");
+  require_contiguous(weight, "layer_norm");
+  require_contiguous(bias, "layer_norm");
+  const int64_t d = x.dim(x.rank() - 1);
+  if (weight.size() != d || bias.size() != d) {
+    throw std::invalid_argument("layer_norm: weight and bias must match the last dimension");
+  }
+  const int64_t rows = d == 0 ? 0 : x.size() / d;
+  Tensor out = Tensor::zeros(x.shape());
+  const float* px = x.data();
+  const float* pw = weight.data();
+  const float* pb = bias.data();
+  float* po = out.data();
+  const int64_t last_stride = x.strides().back();
+  std::vector<int64_t> index(static_cast<size_t>(x.rank()), 0);
+  for (int64_t r = 0; r < rows; ++r) {
+    int64_t rem = r;
+    for (int64_t axis = x.rank() - 2; axis >= 0; --axis) {
+      index[static_cast<size_t>(axis)] = rem % x.dim(axis);
+      rem /= x.dim(axis);
+    }
+    int64_t base = 0;
+    for (int64_t axis = 0; axis < x.rank() - 1; ++axis) {
+      base += index[static_cast<size_t>(axis)] * x.strides()[static_cast<size_t>(axis)];
+    }
+    const float* row = px + base;
+    float mean = 0.0f;
+    for (int64_t i = 0; i < d; ++i) mean += row[i * last_stride];
+    mean /= static_cast<float>(d);
+    float variance = 0.0f;
+    for (int64_t i = 0; i < d; ++i) {
+      const float diff = row[i * last_stride] - mean;
+      variance += diff * diff;
+    }
+    variance /= static_cast<float>(d);
+    const float inv_std = 1.0f / std::sqrt(variance + eps);
+    float* out_row = po + r * d;
+    for (int64_t i = 0; i < d; ++i) {
+      out_row[i] = (row[i * last_stride] - mean) * inv_std * pw[i] + pb[i];
+    }
+  }
+  return out;
+}
+
+Tensor linear(const Tensor& x, const Tensor& weight, const Tensor& bias) {
+  if (x.rank() < 2) throw std::invalid_argument("linear: x must have rank >= 2");
+  if (weight.rank() != 2) throw std::invalid_argument("linear: weight must be 2D");
+  require_contiguous(weight, "linear");
+  require_contiguous(bias, "linear");
+  const int64_t in_features = x.dim(x.rank() - 1);
+  const int64_t out_features = weight.dim(0);
+  if (weight.dim(1) != in_features) throw std::invalid_argument("linear: weight shape does not match input");
+  if (bias.size() != out_features) throw std::invalid_argument("linear: bias shape does not match output");
+  const int64_t rows = in_features == 0 ? 0 : x.size() / in_features;
+  std::vector<int64_t> out_shape = x.shape();
+  if (out_shape.empty()) throw std::logic_error("linear: empty shape");
+  out_shape.back() = out_features;
+  Tensor out = Tensor::zeros(out_shape);
+  const float* px = x.data();
+  const float* pw = weight.data();
+  const float* pb = bias.data();
+  float* po = out.data();
+  const int64_t last_stride = x.strides().back();
+  std::vector<int64_t> index(static_cast<size_t>(x.rank()), 0);
+  for (int64_t r = 0; r < rows; ++r) {
+    int64_t rem = r;
+    for (int64_t axis = x.rank() - 2; axis >= 0; --axis) {
+      index[static_cast<size_t>(axis)] = rem % x.dim(axis);
+      rem /= x.dim(axis);
+    }
+    int64_t base = 0;
+    for (int64_t axis = 0; axis < x.rank() - 1; ++axis) {
+      base += index[static_cast<size_t>(axis)] * x.strides()[static_cast<size_t>(axis)];
+    }
+    for (int64_t o = 0; o < out_features; ++o) {
+      float acc = pb[o];
+      for (int64_t i = 0; i < in_features; ++i) acc += px[base + i * last_stride] * pw[o * in_features + i];
+      po[r * out_features + o] = acc;
+    }
+  }
+  return out;
+}
+
+float cross_entropy(const Tensor& logits, const std::vector<int64_t>& targets) {
+  if (logits.rank() != 2) throw std::invalid_argument("cross_entropy: logits must be 2D");
+  const int64_t rows = logits.dim(0);
+  const int64_t classes = logits.dim(1);
+  if (static_cast<int64_t>(targets.size()) != rows) {
+    throw std::invalid_argument("cross_entropy: one target per row is required");
+  }
+  const float* p = logits.data();
+  const int64_t stride0 = logits.strides()[0];
+  const int64_t stride1 = logits.strides()[1];
+  double total = 0.0;
+  for (int64_t r = 0; r < rows; ++r) {
+    const int64_t target = targets[static_cast<size_t>(r)];
+    if (target < 0 || target >= classes) throw std::out_of_range("cross_entropy: target out of range");
+    float max_value = -std::numeric_limits<float>::infinity();
+    for (int64_t c = 0; c < classes; ++c) max_value = std::max(max_value, p[r * stride0 + c * stride1]);
+    float sum = 0.0f;
+    for (int64_t c = 0; c < classes; ++c) sum += std::exp(p[r * stride0 + c * stride1] - max_value);
+    const float log_sum_exp = max_value + std::log(sum);
+    total += static_cast<double>(log_sum_exp - p[r * stride0 + target * stride1]);
+  }
+  return static_cast<float>(total / static_cast<double>(rows));
+}
+
+}  // namespace ct
