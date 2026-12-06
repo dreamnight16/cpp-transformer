@@ -15,6 +15,8 @@ add_library(ct
   src/tensor_file.cpp
   src/tokenizer.cpp
   src/model.cpp
+  src/autograd.cpp
+  src/train.cpp
 )
 target_include_directories(ct PUBLIC include)
 target_compile_features(ct PUBLIC cxx_std_20)
@@ -41,6 +43,7 @@ if(CT_BUILD_TESTS)
     tests/test_ops.cpp
     tests/test_model.cpp
     tests/test_cache.cpp
+    tests/test_train.cpp
   )
   target_link_libraries(ct_tests PRIVATE ct)
   target_compile_definitions(ct_tests PRIVATE CT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

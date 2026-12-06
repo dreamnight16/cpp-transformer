@@ -6,7 +6,7 @@
 
 A decoder-only Transformer implemented from scratch in C++20, small enough to read in one sitting and checked numerically against PyTorch.
 
-The project exists to make the mechanics of a GPT-style model explicit: strided tensors, attention with a causal mask, layer normalization, GELU, greedy decoding, and a key/value cache. There is no deep learning framework underneath. The current release covers inference; training is not implemented yet.
+The project exists to make the mechanics of a GPT-style model explicit: strided tensors, attention with a causal mask, layer normalization, GELU, greedy decoding, and a key/value cache. There is no deep learning framework underneath. The repository contains inference and a small reverse-mode autograd path used by the training loop.
 
 ## Status
 
@@ -17,11 +17,12 @@ The project exists to make the mechanics of a GPT-style model explicit: strided 
 | KV cache and incremental decoding | Implemented, checked against full-sequence forward |
 | Greedy generation | Implemented |
 | Character tokenizer | Implemented |
-| Autograd and training | Not implemented |
+| Autograd | Implemented; full-model gradients compared against PyTorch |
+| Training loop | Implemented for one sequence; no scheduler, data loader, or validation split |
 | SIMD, BLAS, CUDA | Not implemented |
 | Quantization | Not implemented |
 
-The checked-in weights are randomly initialized. Generation therefore produces arbitrary text; it demonstrates the pipeline, not language quality.
+The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with those weights produces arbitrary text; it demonstrates the pipeline, not language quality. The training demo below overfits a 32-token corpus and can be regenerated locally.
 
 ## What is implemented
 
@@ -29,9 +30,11 @@ The checked-in weights are randomly initialized. Generation therefore produces a
 - **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
 - **Model**: 2-layer decoder-only Transformer, pre-layer-norm blocks, learned position embeddings, 2 attention heads, GELU feed-forward network, untied output head.
 - **Inference**: full-sequence forward, KV-cache decoding, greedy generation.
+- **Autograd**: reverse-mode differentiation over a dynamically rebuilt graph, gradient accumulation through repeated `backward` calls, and an Adam optimizer with bias correction.
+- **Training**: `TrainableGPT` exposes every weight as an autograd leaf; `lm_loss` trains next-token prediction on a token sequence.
 - **Serialization**: CTF1 weight files and a small character-level vocabulary.
-- **CLI**: model inspection, generation, and a micro benchmark.
-- **Tests**: 26 tests, including PyTorch reference comparisons for operators and intermediate model activations.
+- **CLI**: model inspection, generation, training, and a micro benchmark.
+- **Tests**: 35 tests, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, and all 30 parameter gradients.
 
 The default geometry is deliberately small: vocabulary 64, context 32, 2 layers, 2 heads, 32 embedding dimensions, 16 dimensions per head. The whole model has 30,656 parameters.
 
@@ -82,13 +85,31 @@ tokens: 33 4 11 11 14 11 20 58 7 40 14 33 4
 text: Hellolu6hOoHe
 ```
 
+### Train
+
+The training command rebuilds the autograd graph for every step, computes mean cross entropy, and updates the parameters with Adam. The input file is encoded with the character tokenizer and truncated to the model context window; this is a single-sequence demo loop, not a general training pipeline.
+
+```bash
+./build/ct_cli train data/tiny.ctf data/vocab.txt examples/train.txt 300 0.01 build/trained.ctf
+```
+
+One measured run on the tiny model:
+
+```
+step 30 loss 0.02077
+trained 300 steps on 32 tokens; loss 4.11306 -> 0.00051
+saved build/trained.ctf
+```
+
+Generation from `build/trained.ctf` continues the corpus it memorized: `hello world. hello world. hello h`. The checkpoint is written in the same CTF1 format as `data/tiny.ctf`, so `info` and `generate` accept it unchanged.
+
 ### Benchmark
 
 ```bash
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate. On an AMD Ryzen 9 9955HX3D with GCC 15.1.0 and `-O3`, one run measured 3.0 GFLOP/s and about 80k tokens/s for the tiny model. These numbers describe a naive scalar implementation, not a tuned kernel; see `docs/numerics.md` for the full environment and method.
+The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate. On an AMD Ryzen 9 9955HX3D with GCC 16.1.0 and `-O3`, one run measured 2.6 GFLOP/s and about 66k tokens/s for the tiny model. These numbers describe a naive scalar implementation, not a tuned kernel; see `docs/numerics.md` for the full environment and method.
 
 ## Numerical verification
 
@@ -97,6 +118,7 @@ The PyTorch reference lives in `tools/export_reference.py` and is written indepe
 - `data/tiny.ctf` — random weights with a fixed seed.
 - `data/golden/tiny.ctf` — embedding, first-block QKV, attention output, both block outputs, final norm, full-sequence logits, and token-by-token cache logits.
 - `data/golden/ops.ctf` — fixtures for matmul, softmax, layer norm, GELU, linear, and cross entropy.
+- `data/golden/train.ctf` — the training loss and gradient for every parameter, produced by a separate PyTorch forward/backward pass.
 
 The fixtures are checked in, so the C++ tests do not require PyTorch. To regenerate them:
 
@@ -105,23 +127,24 @@ python -m pip install torch
 python tools/export_reference.py
 ```
 
-The reference implementation also checks its own full-sequence result against token-by-token KV-cache decoding; the two differ by less than `1e-7`. C++ tolerances are listed in `docs/numerics.md`.
+The reference implementation also checks its own full-sequence result against token-by-token KV-cache decoding; the two differ by less than `1e-7`. The training fixture reports loss `4.181695`, and the C++ loss and all 30 parameter gradients match it within the tolerances in `docs/numerics.md`. LayerNorm with a non-uniform scale is additionally checked by central differences in the C++ test suite.
 
 ## Layout
 
 ```
 include/ct/        public headers
-src/               tensor, operators, file format, tokenizer, model
+src/               tensor, operators, autograd, training, file format, tokenizer, model
 tests/             test harness and numerical comparisons
 tools/             CLI and PyTorch reference exporter
 data/              vocabulary, weights, golden tensors
+examples/          tiny training corpus used by the CLI demo
 docs/              architecture, numeric checks, file format, reading path
 ```
 
 ## Known limitations
 
 - CPU only, scalar loops, no threading in the model path.
-- No autograd, optimizer, or training loop. The project does not claim to be a training framework.
+- Training is a single-sequence loop in the CLI. There is no data loader, learning-rate schedule, gradient clipping, validation split, or checkpoint resume; the project does not claim to be a training framework.
 - Character-level tokenizer only; there is no BPE or SentencePiece integration.
 - One architecture variant. Layer norm placement, position encoding, and activation are fixed and documented in `docs/architecture.md`.
 - The benchmark is a smoke test, not a CPU performance study.

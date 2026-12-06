@@ -83,6 +83,7 @@ class GPTModel {
   static GPTModel load(const std::string& path);
 
   const GPTConfig& config() const { return config_; }
+  const GPTWeights& weights() const { return weights_; }
   int64_t parameter_count() const;
 
   // tokens holds [batch, sequence] token ids in row-major order. With a cache,

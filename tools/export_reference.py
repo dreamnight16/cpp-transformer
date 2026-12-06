@@ -215,6 +215,31 @@ def make_ops_fixture() -> tuple[dict[str, str], dict[str, torch.Tensor]]:
     return meta, tensors
 
 
+def make_training_fixture() -> None:
+    with torch.enable_grad():
+        weights = {name: tensor.detach().clone().requires_grad_(True)
+                   for name, tensor in init_weights().items()}
+        logits, _ = full_forward(TOKENS[:-1], weights)
+        targets = torch.tensor(TOKENS[1:], dtype=torch.long)
+        loss = torch.nn.functional.cross_entropy(logits.reshape(-1, V), targets)
+        loss.backward()
+        tensors = {"loss": loss.detach().reshape(1)}
+        for name, tensor in weights.items():
+            if tensor.grad is None:
+                raise SystemExit(f"reference gradient missing for {name}")
+            tensors["grad." + name] = tensor.grad.detach()
+    meta = {
+        "format": "ctf1",
+        "purpose": "tiny GPT training reference",
+        "tokens": " ".join(str(t) for t in TOKENS),
+        "seed": str(SEED),
+        "source": "tools/export_reference.py",
+        "loss_definition": "mean cross entropy over next-token targets",
+    }
+    write_ctf(GOLDEN / "train.ctf", meta, tensors)
+    print(f"wrote {GOLDEN / 'train.ctf'} ({len(tensors)} tensors, loss {loss.item():.6f})")
+
+
 def main() -> None:
     torch.set_grad_enabled(False)
     DATA.mkdir(exist_ok=True)
@@ -266,6 +291,8 @@ def main() -> None:
 
     ops_meta, ops_tensors = make_ops_fixture()
     write_ctf(GOLDEN / "ops.ctf", ops_meta, ops_tensors)
+
+    make_training_fixture()
 
     print(f"wrote {DATA / 'tiny.ctf'} ({len(weights)} tensors)")
     print(f"wrote {GOLDEN / 'tiny.ctf'} ({len(golden)} tensors)")

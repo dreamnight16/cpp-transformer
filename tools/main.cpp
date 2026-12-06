@@ -1,5 +1,7 @@
 #include "ct/model.h"
+#include "ct/tensor_file.h"
 #include "ct/tokenizer.h"
+#include "ct/train.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,9 +9,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <string>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -19,7 +24,8 @@ int usage() {
   std::cerr << "usage:\n"
             << "  ct_cli info <model.ctf>\n"
             << "  ct_cli generate <model.ctf> <vocab.txt> <prompt> [max_new_tokens]\n"
-            << "  ct_cli bench <model.ctf> [iterations]\n";
+            << "  ct_cli bench <model.ctf> [iterations]\n"
+            << "  ct_cli train <model.ctf> <vocab.txt> <text_file> [steps] [learning_rate] [out.ctf]\n";
   return 2;
 }
 
@@ -27,6 +33,52 @@ int64_t parse_int(const char* text, const char* what) {
   try {
     size_t used = 0;
     const long long value = std::stoll(text, &used);
+    if (used != std::string(text).size()) throw std::invalid_argument("trailing characters");
+    return value;
+  } catch (const std::exception&) {
+    throw std::invalid_argument(std::string("invalid ") + what + ": " + text);
+  }
+}
+
+std::string read_text(const char* path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) throw std::runtime_error(std::string("cannot open text file: ") + path);
+  std::ostringstream buffer;
+  buffer << input.rdbuf();
+  return buffer.str();
+}
+
+std::map<std::string, ct::Tensor> flatten_weights(const ct::GPTWeights& weights) {
+  std::map<std::string, ct::Tensor> tensors;
+  tensors["tok_emb.weight"] = weights.token_embedding;
+  tensors["pos_emb.weight"] = weights.position_embedding;
+  for (size_t i = 0; i < weights.layers.size(); ++i) {
+    const std::string prefix = "layers." + std::to_string(i) + ".";
+    const ct::GPTLayerWeights& layer = weights.layers[i];
+    tensors[prefix + "ln1.weight"] = layer.ln1_weight;
+    tensors[prefix + "ln1.bias"] = layer.ln1_bias;
+    tensors[prefix + "attn.wqkv.weight"] = layer.attn_qkv_weight;
+    tensors[prefix + "attn.wqkv.bias"] = layer.attn_qkv_bias;
+    tensors[prefix + "attn.proj.weight"] = layer.attn_proj_weight;
+    tensors[prefix + "attn.proj.bias"] = layer.attn_proj_bias;
+    tensors[prefix + "ln2.weight"] = layer.ln2_weight;
+    tensors[prefix + "ln2.bias"] = layer.ln2_bias;
+    tensors[prefix + "mlp.fc.weight"] = layer.mlp_fc_weight;
+    tensors[prefix + "mlp.fc.bias"] = layer.mlp_fc_bias;
+    tensors[prefix + "mlp.proj.weight"] = layer.mlp_proj_weight;
+    tensors[prefix + "mlp.proj.bias"] = layer.mlp_proj_bias;
+  }
+  tensors["ln_f.weight"] = weights.ln_f_weight;
+  tensors["ln_f.bias"] = weights.ln_f_bias;
+  tensors["lm_head.weight"] = weights.lm_head_weight;
+  tensors["lm_head.bias"] = weights.lm_head_bias;
+  return tensors;
+}
+
+double parse_double(const char* text, const char* what) {
+  try {
+    size_t used = 0;
+    const double value = std::stod(text, &used);
     if (used != std::string(text).size()) throw std::invalid_argument("trailing characters");
     return value;
   } catch (const std::exception&) {
@@ -125,6 +177,54 @@ int main(int argc, char** argv) {
                 << median_forward * 1000.0 << " ms, " << static_cast<double>(context) / median_forward
                 << " tokens/s\n";
       std::cout << "threads " << std::thread::hardware_concurrency() << ", checksum " << checksum << "\n";
+      return 0;
+    }
+    if (command == "train") {
+      if (argc < 5 || argc > 8) return usage();
+      const ct::GPTModel base = ct::GPTModel::load(argv[2]);
+      const ct::CharTokenizer tokenizer(argv[3]);
+      std::vector<int64_t> tokens = tokenizer.encode(read_text(argv[4]));
+      if (tokens.size() < 2) throw std::invalid_argument("training text must encode to at least two tokens");
+      if (static_cast<int64_t>(tokens.size()) > base.config().block_size) {
+        tokens.resize(static_cast<size_t>(base.config().block_size));
+      }
+      const int64_t steps = argc >= 6 ? parse_int(argv[5], "steps") : 100;
+      if (steps < 1) throw std::invalid_argument("steps must be positive");
+      const double learning_rate = argc >= 7 ? parse_double(argv[6], "learning_rate") : 0.01;
+      if (learning_rate <= 0.0) throw std::invalid_argument("learning_rate must be positive");
+
+      ct::TrainableGPT model = ct::TrainableGPT::from_weights(base.config(), base.weights());
+      ct::Adam optimizer(model.parameters(), static_cast<float>(learning_rate));
+      float first = 0.0f;
+      float last = 0.0f;
+      const int64_t report_every = std::max<int64_t>(1, steps / 10);
+      for (int64_t step = 1; step <= steps; ++step) {
+        optimizer.zero_grad();
+        ct::NodePtr loss = model.lm_loss(tokens, 1);
+        last = loss->value.at({0});
+        if (step == 1) first = last;
+        ct::backward(loss);
+        optimizer.step();
+        if (step % report_every == 0 || step == steps) {
+          std::cout << "step " << step << " loss " << std::fixed << std::setprecision(5) << last << "\n";
+        }
+      }
+      std::cout << "trained " << steps << " steps on " << tokens.size() << " tokens; loss " << std::fixed
+                << std::setprecision(5) << first << " -> " << last << "\n";
+      if (argc == 8) {
+        const ct::GPTWeights weights = model.to_weights();
+        const ct::GPTConfig& config = model.config();
+        std::map<std::string, std::string> meta;
+        meta["dtype"] = "f32";
+        meta["vocab_size"] = std::to_string(config.vocab_size);
+        meta["block_size"] = std::to_string(config.block_size);
+        meta["n_layer"] = std::to_string(config.n_layer);
+        meta["n_head"] = std::to_string(config.n_head);
+        meta["n_embd"] = std::to_string(config.n_embd);
+        meta["layer_norm_eps"] = std::to_string(config.layer_norm_eps);
+        ct::write_tensor_file(argv[7], meta, flatten_weights(weights));
+        std::cout << "saved " << argv[7] << "\n";
+      }
       return 0;
     }
     return usage();

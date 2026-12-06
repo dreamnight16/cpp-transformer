@@ -82,6 +82,28 @@ reallocating.
 `generate_greedy` creates a fresh cache, processes the prompt, then appends the
 argmax token until `max_new_tokens` or `block_size` is reached.
 
+## Training path
+
+`TrainableGPT` owns the same weights as `GPTModel`, but each weight is a leaf
+`Node` in an autograd graph. A forward pass rebuilds the graph on every call:
+operation nodes hold their output value, their inputs, and a closure that pushes
+the output gradient into those inputs. `backward(root, scale)` visits nodes in
+reverse topological order; it resets the root gradient to `scale` and lets every
+closure accumulate into its inputs. Calling `backward` on several losses before
+`Adam::step()` therefore implements gradient accumulation.
+
+The graph covers embedding lookup, linear, LayerNorm, exact GELU, matmul,
+causal attention, cross entropy, and sum. `causal_attention` differentiates the
+softmax and the value product directly instead of materializing a second
+attention implementation. There is no general-purpose broadcasting rule: every
+op checks that its operands have the shapes the model produces.
+
+`lm_loss(tokens, batch)` builds next-token inputs and targets, runs the model,
+and returns mean cross entropy. `Adam` keeps first and second moment tensors for
+every parameter, applies bias correction, and updates the leaf values in place.
+The CLI `train` command is a single-sequence loop around this API; it does not
+implement datasets, schedules, or checkpoint resume.
+
 ## Weight file
 
 `GPTModel::load` reads a CTF1 file. The metadata supplies `vocab_size`,
@@ -91,7 +113,9 @@ the tensor count is `6 + 12 * n_layer`. See `docs/formats.md`.
 
 ## Deliberate gaps
 
-The repository does not implement autograd, an optimizer, or a training loop.
-It also does not contain SIMD kernels, BLAS integration, CUDA, quantization, or
-a production tokenizer. Those are separate engineering steps; the current code
-is an inference reference with numerical tests, not a training framework.
+The training path is deliberately narrow: one sequence per step, no data loader,
+no learning-rate schedule, no gradient clipping, and no validation split. The
+repository also does not contain SIMD kernels, BLAS integration, CUDA,
+quantization, or a production tokenizer. Those are separate engineering steps;
+the current code is a readable reference with numerical tests, not a training
+framework.
