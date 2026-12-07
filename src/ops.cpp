@@ -43,6 +43,52 @@ std::vector<int64_t> broadcast_shape(const Tensor& a, const Tensor& b) {
   return shape;
 }
 
+// Output tiles are only 64 columns wide so a packed B tile and one row of
+// accumulators stay cache-resident. Packing B makes the inner j loop contiguous
+// even when B is transposed or otherwise strided; A is read through its strides
+// because the inner loop reuses each A scalar across a whole output tile.
+constexpr int64_t kMatmulNBlock = 64;
+constexpr int64_t kMatmulKBlock = 128;
+
+void matmul_blocked(const float* pa, int64_t a_batch, int64_t a_row, int64_t a_col,
+                    const float* pb, int64_t b_batch, int64_t b_row, int64_t b_col,
+                    float* po, int64_t batch, int64_t m, int64_t n, int64_t k) {
+  if (batch == 0 || m == 0 || n == 0) return;
+  const int64_t n_blocks = (n + kMatmulNBlock - 1) / kMatmulNBlock;
+  const int64_t tasks = batch * n_blocks;
+#ifdef _OPENMP
+  // Each task owns one batch and one disjoint column range of the output, so no
+  // synchronization is needed and the summation order is unchanged.
+#pragma omp parallel for schedule(static) if (tasks > 1)
+#endif
+  for (int64_t task = 0; task < tasks; ++task) {
+    const int64_t bi = task / n_blocks;
+    const int64_t j0 = (task % n_blocks) * kMatmulNBlock;
+    const int64_t bn = std::min(kMatmulNBlock, n - j0);
+    const float* pa_batch = pa + bi * a_batch;
+    const float* pb_batch = pb + bi * b_batch;
+    float* po_batch = po + bi * m * n;
+    std::vector<float> packed(static_cast<size_t>(kMatmulKBlock * bn));
+    for (int64_t p0 = 0; p0 < k; p0 += kMatmulKBlock) {
+      const int64_t bk = std::min(kMatmulKBlock, k - p0);
+      for (int64_t pp = 0; pp < bk; ++pp) {
+        const float* b_values = pb_batch + (p0 + pp) * b_row + j0 * b_col;
+        float* dest = packed.data() + pp * bn;
+        for (int64_t jj = 0; jj < bn; ++jj) dest[jj] = b_values[jj * b_col];
+      }
+      for (int64_t i = 0; i < m; ++i) {
+        const float* a_values = pa_batch + i * a_row;
+        float* out_row = po_batch + i * n + j0;
+        for (int64_t pp = 0; pp < bk; ++pp) {
+          const float av = a_values[(p0 + pp) * a_col];
+          const float* b_tile = packed.data() + pp * bn;
+          for (int64_t jj = 0; jj < bn; ++jj) out_row[jj] += av * b_tile[jj];
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 Tensor matmul(const Tensor& a, const Tensor& b) {
@@ -53,20 +99,12 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     const int64_t n = b.dim(1);
     if (k != k2) throw std::invalid_argument("matmul: inner dimensions do not match");
     Tensor out = Tensor::zeros({m, n});
-    const float* pa = a.data();
-    const float* pb = b.data();
-    float* po = out.data();
+    if (m == 0 || n == 0) return out;
     const int64_t a0 = a.strides()[0];
     const int64_t a1 = a.strides()[1];
     const int64_t b0 = b.strides()[0];
     const int64_t b1 = b.strides()[1];
-    for (int64_t i = 0; i < m; ++i) {
-      for (int64_t j = 0; j < n; ++j) {
-        float acc = 0.0f;
-        for (int64_t p = 0; p < k; ++p) acc += pa[i * a0 + p * a1] * pb[p * b0 + j * b1];
-        po[i * n + j] = acc;
-      }
-    }
+    matmul_blocked(a.data(), 0, a0, a1, b.data(), 0, b0, b1, out.data(), 1, m, n, k);
     return out;
   }
   if (a.rank() == 3 && b.rank() == 3) {
@@ -78,22 +116,10 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     }
     const int64_t n = b.dim(2);
     Tensor out = Tensor::zeros({batch, m, n});
+    if (batch == 0 || m == 0 || n == 0) return out;
     const int64_t a0 = a.strides()[0], a1 = a.strides()[1], a2 = a.strides()[2];
     const int64_t b0 = b.strides()[0], b1 = b.strides()[1], b2 = b.strides()[2];
-    const float* pa = a.data();
-    const float* pb = b.data();
-    float* po = out.data();
-    for (int64_t bi = 0; bi < batch; ++bi) {
-      for (int64_t i = 0; i < m; ++i) {
-        for (int64_t j = 0; j < n; ++j) {
-          float acc = 0.0f;
-          for (int64_t p = 0; p < k; ++p) {
-            acc += pa[bi * a0 + i * a1 + p * a2] * pb[bi * b0 + p * b1 + j * b2];
-          }
-          po[(bi * m + i) * n + j] = acc;
-        }
-      }
-    }
+    matmul_blocked(a.data(), a0, a1, a2, b.data(), b0, b1, b2, out.data(), batch, m, n, k);
     return out;
   }
   throw std::invalid_argument("matmul: expected two 2D tensors or two 3D tensors");

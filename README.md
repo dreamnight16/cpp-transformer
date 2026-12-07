@@ -8,6 +8,10 @@ A decoder-only Transformer implemented from scratch in C++20, small enough to re
 
 The project exists to make the mechanics of a GPT-style model explicit: strided tensors, attention with a causal mask, layer normalization, GELU, greedy decoding, and a key/value cache. There is no deep learning framework underneath. The repository contains inference and a small reverse-mode autograd path used by the training loop.
 
+![Architecture: the CLI, tests, and PyTorch exporter consume one C++ library built from tensor, operator, model, and autograd layers; checked-in fixtures and benchmark runs provide the evidence](docs/architecture.png)
+
+*Diagram of the module boundaries and data flow in this repository; it is not a mock-up.*
+
 ## Status
 
 | Area | State |
@@ -27,14 +31,14 @@ The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with
 ## What is implemented
 
 - **Tensor** with shape, strides, storage offset, shared ownership, and views from `reshape`, `transpose`, and `slice`. Right-aligned broadcasting is available through `broadcast_to` and binary `add`; broadcast results are contiguous copies, not zero-stride views.
-- **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
+- **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed, cache-blocked over output columns and K, optional OpenMP over independent output tiles), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
 - **Model**: 2-layer decoder-only Transformer, pre-layer-norm blocks, learned position embeddings, 2 attention heads, GELU feed-forward network, untied output head.
 - **Inference**: full-sequence forward, KV-cache decoding, greedy generation.
 - **Autograd**: reverse-mode differentiation over a dynamically rebuilt graph, gradient accumulation through repeated `backward` calls, and an Adam optimizer with bias correction.
 - **Training**: `TrainableGPT` exposes every weight as an autograd leaf; `lm_loss` trains next-token prediction on a token sequence.
 - **Serialization**: CTF1 weight files and a small character-level vocabulary.
 - **CLI**: model inspection, generation, training, and a micro benchmark.
-- **Tests**: 49 tests, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, all 30 parameter gradients, randomized shape/layout checks, and extreme-value contracts.
+- **Tests**: 52 tests, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, all 30 parameter gradients, randomized shape/layout checks, blocked-path multi-block and boundary shapes, and extreme-value contracts.
 
 The default geometry is deliberately small: vocabulary 64, context 32, 2 layers, 2 heads, 32 embedding dimensions, 16 dimensions per head. The whole model has 30,656 parameters.
 
@@ -56,6 +60,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
 cmake --build build
 .\build\ct_tests.exe
 ```
+
+`CT_ENABLE_OPENMP` is off by default. To parallelize independent matrix-multiplication output tiles, configure with `-DCT_ENABLE_OPENMP=ON`; the rest of the model path stays single-threaded.
 
 ### Inspect the model
 
@@ -109,7 +115,7 @@ Generation from `build/trained.ctf` continues the corpus it memorized: `hello wo
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate. On an AMD Ryzen 9 9955HX3D with GCC 16.1.0 and `-O3`, one run measured 2.6 GFLOP/s and about 66k tokens/s for the tiny model. These numbers describe a naive scalar implementation, not a tuned kernel; see `docs/numerics.md` for the full environment and method.
+The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate; `--env` also prints the compiler, C++ standard, OpenMP state, and hardware thread count. On an AMD Ryzen 9 9955HX3D with GCC 16.1.0 and `-O3`, the pre-change build measured 11.4–12.2 ms (2.8–2.9 GFLOP/s). After cache blocking, fourteen independent runs of the default build measured 1.05–1.45 ms (23.2–31.9 GFLOP/s); the spread is run-to-run variation on a shared machine. Runs with `CT_ENABLE_OPENMP=ON` measured 0.72–0.76 ms (44.2–46.4 GFLOP/s). The 32-token forward stayed in a 61k–86k tokens/s range across builds; matrix multiplication is the part that changed. This is still a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
 
 ## Numerical verification
 
@@ -143,11 +149,11 @@ docs/              architecture, numeric checks, file format, reading path
 
 ## Known limitations
 
-- CPU only, scalar loops, no threading in the model path.
+- CPU only; loop-based kernels with cache-blocked matmul and optional OpenMP for matmul only (default off); no SIMD, BLAS, or CUDA path.
 - Training is a single-sequence loop in the CLI. There is no data loader, learning-rate schedule, gradient clipping, validation split, or checkpoint resume; the project does not claim to be a training framework.
 - Character-level tokenizer only; there is no BPE or SentencePiece integration.
 - One architecture variant. Layer norm placement, position encoding, and activation are fixed and documented in `docs/architecture.md`.
-- The benchmark is a smoke test, not a CPU performance study.
+- The benchmark is a smoke test at one size, not a CPU performance study or a tuned kernel.
 - Broadcasting materializes its result. There is no zero-stride expanded view, and the autograd graph does not broadcast.
 
 ## License

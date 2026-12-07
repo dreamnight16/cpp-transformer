@@ -317,6 +317,63 @@ CT_TEST(random_matmul_batched_views_match_naive_reference) {
   }
 }
 
+CT_TEST(blocked_matmul_2d_offset_views_match_naive_reference) {
+  Rng rng(0x6b10c0deu);
+  const int64_t m = 65;
+  const int64_t k = 130;
+  const int64_t n = 129;
+  Tensor a = offset_view({m, k}, random_values(rng, m * k, -1.5f, 1.5f));
+  Tensor b = offset_view({n, k}, random_values(rng, n * k, -1.5f, 1.5f)).transpose(0, 1);
+  CHECK(!a.is_contiguous());
+  CHECK(!b.is_contiguous());
+  const Tensor got = ct::matmul(a, b);
+  const Tensor want = naive_matmul_2d(a, b);
+  CHECK(got.shape() == want.shape());
+  CHECK(got.is_contiguous());
+  ct::test::check_tensor_near(got, want, 1e-4f, 1e-4f,
+                              "blocked matmul 2d shape=" + shape_string({m, k}) + "x" +
+                                  shape_string({k, n}));
+}
+
+CT_TEST(blocked_matmul_3d_offset_views_match_naive_reference) {
+  Rng rng(0x3d0b10c0u);
+  const int64_t batch = 2;
+  const int64_t m = 65;
+  const int64_t k = 130;
+  const int64_t n = 129;
+  Tensor a = offset_view({batch, m, k}, random_values(rng, batch * m * k, -1.5f, 1.5f));
+  Tensor b = offset_view({batch, n, k}, random_values(rng, batch * k * n, -1.5f, 1.5f)).transpose(1, 2);
+  CHECK(!a.is_contiguous());
+  CHECK(!b.is_contiguous());
+  const Tensor got = ct::matmul(a, b);
+  const Tensor want = naive_matmul_3d(a, b);
+  CHECK(got.shape() == want.shape());
+  CHECK(got.is_contiguous());
+  ct::test::check_tensor_near(got, want, 1e-4f, 1e-4f,
+                              "blocked matmul 3d shape=" + shape_string({batch, m, k}) + "x" +
+                                  shape_string({batch, k, n}));
+}
+
+CT_TEST(matmul_block_boundaries_match_naive_reference) {
+  Rng rng(0x51ceb10cu);
+  const int64_t shapes[][3] = {{1, 1, 1},  {2, 3, 1},   {3, 1, 2},   {63, 64, 65},
+                               {64, 128, 64}, {65, 129, 129}, {3, 260, 2}};
+  for (const auto& shape : shapes) {
+    const int64_t m = shape[0];
+    const int64_t k = shape[1];
+    const int64_t n = shape[2];
+    Tensor a = offset_view({m, k}, random_values(rng, m * k, -1.5f, 1.5f));
+    Tensor b = offset_view({k, n}, random_values(rng, k * n, -1.5f, 1.5f));
+    const Tensor got = ct::matmul(a, b);
+    const Tensor want = naive_matmul_2d(a, b);
+    CHECK(got.shape() == want.shape());
+    CHECK(got.is_contiguous());
+    ct::test::check_tensor_near(got, want, 1e-4f, 1e-4f,
+                                "matmul boundary shape=" + shape_string({m, k}) + "x" +
+                                    shape_string({k, n}));
+  }
+}
+
 CT_TEST(random_broadcast_and_add_views_match_naive_reference) {
   Rng rng(0x13579bdfu);
   for (int64_t case_index = 0; case_index < 10; ++case_index) {

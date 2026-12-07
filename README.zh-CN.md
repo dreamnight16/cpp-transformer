@@ -8,6 +8,10 @@
 
 这个项目的目的是把 GPT 类模型的机制摊开：带 stride 的张量、因果 mask 的注意力、LayerNorm、GELU、贪心解码、KV Cache，以及一个小型反向模式自动微分与训练循环。底层没有深度学习框架。
 
+![架构图：命令行、测试与 PyTorch 导出器共用同一个 C++ 库，库内分为张量、算子、模型与自动微分层；固定数据与基准输出提供证据](docs/architecture.png)
+
+*本仓库模块边界与数据流示意图；不是界面 mock-up。*
+
 ## 当前状态
 
 | 模块 | 状态 |
@@ -27,14 +31,14 @@
 ## 已实现内容
 
 - **张量**：shape、stride、存储偏移、共享所有权，以及 `reshape`、`transpose`、`slice` 产生的视图。`broadcast_to` 与二元 `add` 支持右对齐广播；广播结果是连续副本，不是零 stride 视图。
-- **算子**：矩阵乘（2D 与同 batch 3D，支持非连续输入）、加法、精确 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
+- **算子**：矩阵乘（2D 与同 batch 3D，支持非连续输入，按输出列与 K 维分块，可选对独立输出分块启用 OpenMP）、加法、精确 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
 - **模型**：2 层 decoder-only Transformer，pre-LN 结构，可学习位置编码，2 个注意力头，GELU 前馈网络，输出头不共享词嵌入权重。
 - **推理**：整段前向、KV Cache 增量解码、贪心生成。
 - **自动微分**：在每次前向时重建的计算图上做反向模式求导，重复 `backward` 可累积梯度，Adam 优化器带偏差修正。
 - **训练**：`TrainableGPT` 把全部权重暴露为自动微分叶子节点，`lm_loss` 在 token 序列上做下一 token 预测。
 - **序列化**：CTF1 权重格式与字符级词表。
 - **命令行**：模型信息、生成、训练、微基准。
-- **测试**：49 个测试，包含算子、模型中间激活、训练损失和全部 30 个参数梯度的 PyTorch 参考对比，以及随机 shape/布局检查和极值契约检查。
+- **测试**：52 个测试，包含算子、模型中间激活、训练损失和全部 30 个参数梯度的 PyTorch 参考对比，以及随机 shape/布局检查、分块路径的多块与边界形状检查和极值契约检查。
 
 默认规模是刻意压小的：词表 64，上下文 32，2 层，2 头，嵌入维度 32，每头 16 维。全模型共 30,656 个参数。
 
@@ -56,6 +60,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
 cmake --build build
 .\build\ct_tests.exe
 ```
+
+`CT_ENABLE_OPENMP` 默认关闭。配置时加 `-DCT_ENABLE_OPENMP=ON` 可并行化互不重叠的矩阵乘输出分块；模型其余路径仍为单线程。
 
 ### 查看模型信息
 
@@ -100,7 +106,7 @@ saved build/trained.ctf
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-基准会输出 256×256×256 矩阵乘速率与 32 token 前向速率。在 AMD Ryzen 9 9955HX3D、GCC 16.1.0、`-O3` 下的一次测量为 2.6 GFLOP/s，tiny 模型约 6.6 万 tokens/s。这是朴素标量实现的数字，不是调优后的 kernel；完整环境与测量方式见 `docs/numerics.md`。
+基准输出 256×256×256 矩阵乘速率与 32 token 前向速率；加 `--env` 还会输出编译器、C++ 标准、OpenMP 状态与硬件线程数。在 AMD Ryzen 9 9955HX3D、GCC 16.1.0、`-O3` 下，分块前为 11.4–12.2 ms（2.8–2.9 GFLOP/s）；分块后默认构建 14 次独立运行为 1.05–1.45 ms（23.2–31.9 GFLOP/s），波动来自共享机器的运行间差异。`CT_ENABLE_OPENMP=ON` 时为 0.72–0.76 ms（44.2–46.4 GFLOP/s）。各构建的 32 token 前向在 6.1 万–8.6 万 tokens/s 区间，变化的是矩阵乘。这仍是单一尺寸的冒烟测试，不是调优后的 kernel；原始运行、机器信息与方法见 `docs/numerics.md`。
 
 ## 数值验证
 
@@ -134,11 +140,11 @@ docs/              架构、数值验证、文件格式、阅读路径
 
 ## 已知限制
 
-- 仅 CPU，标量循环，模型路径没有多线程。
+- 仅 CPU；循环实现，矩阵乘做缓存分块，可选 OpenMP 且只作用于矩阵乘（默认关闭）；没有 SIMD、BLAS 或 CUDA 路径。
 - 训练是命令行里的单序列循环，没有数据加载器、学习率调度、梯度裁剪、验证集或断点续训。项目不声称自己是训练框架。
 - 只有字符级 Tokenizer，没有接入 BPE 或 SentencePiece。
 - 只有一种结构。LayerNorm 位置、位置编码和激活函数固定，文档见 `docs/architecture.md`。
-- 基准是冒烟测试，不是系统性的 CPU 性能研究。
+- 基准是单一尺寸的冒烟测试，不是系统性的 CPU 性能研究，也不是调优后的 kernel。
 - 广播会实际展开数据；没有零 stride 的扩展视图，自动微分图也不做广播。
 
 ## 许可证

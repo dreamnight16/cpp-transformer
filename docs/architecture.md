@@ -21,16 +21,34 @@ contiguous.
 
 ## Operators
 
-All operators are scalar loops. They validate shapes and support non-contiguous
-inputs where the mathematical operation allows it:
+Most operators are scalar loops over logical rows. `matmul` adds cache blocking
+but is still a hand-written loop. All operators validate shapes and support
+non-contiguous inputs where the mathematical operation allows it:
 
 - `matmul`: 2D, or two 3D tensors with the same batch size. Inner dimensions
-  must agree.
+  must agree. Inputs may have arbitrary batch, row, and column strides; the
+  output is a contiguous tensor.
 - `softmax`: any axis, implemented with a max subtraction for stability.
 - `layer_norm`: normalizes the last axis with biased variance and `eps`.
 - `gelu`: exact erf form, `0.5 * x * (1 + erf(x / sqrt(2)))`.
 - `linear`: `y = x @ W^T + b`, with weight shape `[out_features, in_features]`.
 - `cross_entropy`: mean negative log probability over rows.
+
+### Blocked matrix multiplication
+
+`matmul` splits the output into column tiles of 64 and walks the K dimension in
+blocks of 128. For each K block it packs the corresponding B tile into a
+contiguous buffer, so the innermost loop over 64 output columns reads and writes
+contiguous memory even when B is transposed or strided. A is read through its
+own strides and one scalar is reused across the tile. The accumulation order is
+unchanged by blocking.
+
+With `CT_ENABLE_OPENMP=ON`, independent output-column tiles are distributed
+across threads. Two tasks never write the same output element, so no
+synchronization or atomic update is needed; each task owns its packed B buffer.
+The default build is single-threaded. The kernel has no SIMD intrinsics, BLAS
+call, GPU path, or autotuning; it is a cache-blocked reference loop, not a tuned
+kernel.
 
 ## Model definition
 
@@ -117,6 +135,7 @@ the tensor count is `6 + 12 * n_layer`. See `docs/formats.md`.
 The training path is deliberately narrow: one sequence per step, no data loader,
 no learning-rate schedule, no gradient clipping, and no validation split. The
 repository also does not contain SIMD kernels, BLAS integration, CUDA,
-quantization, or a production tokenizer. Those are separate engineering steps;
-the current code is a readable reference with numerical tests, not a training
-framework.
+quantization, or a production tokenizer. The matrix multiplication is cache
+blocked but not a tuned kernel: there is no SIMD, no BLAS, no GPU path, and no
+autotuning. Those are separate engineering steps; the current code is a readable
+reference with numerical tests, not a training framework.

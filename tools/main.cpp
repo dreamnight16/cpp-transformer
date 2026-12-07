@@ -24,7 +24,7 @@ int usage() {
   std::cerr << "usage:\n"
             << "  ct_cli info <model.ctf>\n"
             << "  ct_cli generate <model.ctf> <vocab.txt> <prompt> [max_new_tokens]\n"
-            << "  ct_cli bench <model.ctf> [iterations]\n"
+            << "  ct_cli bench <model.ctf> [iterations] [--env]\n"
             << "  ct_cli train <model.ctf> <vocab.txt> <text_file> [steps] [learning_rate] [out.ctf]\n";
   return 2;
 }
@@ -134,10 +134,31 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (command == "bench") {
-      if (argc != 3 && argc != 4) return usage();
-      const int64_t iterations = argc == 4 ? parse_int(argv[3], "iterations") : 20;
+      if (argc < 3) return usage();
+      int64_t iterations = 20;
+      bool have_iterations = false;
+      bool show_environment = false;
+      for (int i = 3; i < argc; ++i) {
+        const std::string option = argv[i];
+        if (option == "--env") {
+          show_environment = true;
+          continue;
+        }
+        if (have_iterations) return usage();
+        iterations = parse_int(argv[i], "iterations");
+        have_iterations = true;
+      }
       if (iterations < 3) throw std::invalid_argument("iterations must be at least 3");
       const ct::GPTModel model = ct::GPTModel::load(argv[2]);
+      if (show_environment) {
+        std::cout << "environment: compiler " << __VERSION__ << ", c++ " << __cplusplus
+#ifdef _OPENMP
+                  << ", openmp on"
+#else
+                  << ", openmp off"
+#endif
+                  << ", hardware_threads " << std::thread::hardware_concurrency() << "\n";
+      }
       const int64_t size = 256;
       ct::Tensor a = ct::Tensor::zeros({size, size});
       ct::Tensor b = ct::Tensor::zeros({size, size});

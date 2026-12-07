@@ -4,6 +4,7 @@ project(cpp_transformer VERSION 0.1.0 LANGUAGES CXX)
 option(CT_BUILD_TESTS "Build the test suite" ON)
 option(CT_BUILD_TOOLS "Build the CLI and benchmark tools" ON)
 option(CT_ENABLE_NATIVE "Compile with -march=native where supported" OFF)
+option(CT_ENABLE_OPENMP "Parallelize independent matmul output tiles with OpenMP" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -20,6 +21,11 @@ add_library(ct
 )
 target_include_directories(ct PUBLIC include)
 target_compile_features(ct PUBLIC cxx_std_20)
+
+if(CT_ENABLE_OPENMP)
+  find_package(OpenMP REQUIRED)
+  target_link_libraries(ct PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 if(MSVC)
   target_compile_options(ct PRIVATE /W4 /permissive-)

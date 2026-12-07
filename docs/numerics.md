@@ -49,6 +49,7 @@ largest failing difference with its index.
 | Every parameter gradient | `atol 2e-4`, `rtol 2e-3` |
 | Random matmul, 2D | `atol 3e-5`, `rtol 3e-5` |
 | Random matmul, batched 3D | `atol 4e-5`, `rtol 4e-5` |
+| Blocked matmul, offset/transposed 2D/3D and boundary shapes | `atol 1e-4`, `rtol 1e-4` |
 | Random broadcast copy | exact, `0` |
 | Random broadcast add | `atol 1e-6`, `rtol 1e-6` |
 | Random softmax | `atol 2e-6`, `rtol 2e-6` |
@@ -61,7 +62,15 @@ or behavior: every comparison first requires equal shapes and contiguous data.
 The randomized cases use deterministic xorshift32 seeds: matmul 2D
 `0x5eed1234` (12 cases), matmul 3D `0x0badf00d` (6), broadcast and add
 `0x13579bdf` (10), softmax `0x2468ace0` (12), and LayerNorm `0x0f1e2d3c`
-(10). Their reference lives in `tests/test_numerics.cpp` and uses logical
+(10). The blocked path adds 2D `0x6b10c0de` (65×130×129, offset A and
+transposed offset B), 3D `0x3d0b10c0` (batch 2, 65×130×129), and boundary
+shapes under `0x51ceb10c`: 1×1×1, 2×3×1, 3×1×2, 63×64×65, 64×128×64,
+65×129×129, and 3×260×2. Those inputs cross the 64-column and 128-wide K
+block boundaries and include a K larger than two blocks. A probe linked against
+the same library measured maximum absolute differences of `1.53e-5` (2D),
+`1.34e-5` (3D), and `1.53e-5` (boundary set) against the double-precision
+reference, below the `1e-4` test tolerance. Their reference lives in
+`tests/test_numerics.cpp` and uses logical
 `Tensor::at` indices with double-precision accumulation. It does not call the
 operator being tested or the broadcasting helper, so an indexing or
 accumulation error in those paths cannot hide behind a matching reference.
@@ -103,11 +112,11 @@ inputs.
 
 ## Test coverage
 
-The 49 tests cover:
+The 52 tests cover:
 
 - tensor construction, views, storage lifetime, offsets, and invalid shapes;
 - `broadcast_to` on singleton and non-contiguous dimensions, and broadcast `add` against hand-computed values;
-- matmul on contiguous, non-contiguous, and batched inputs;
+- matmul on contiguous, non-contiguous, and batched inputs, including the cache-blocked path with multi-block and boundary shapes;
 - randomized shapes and layouts for matmul (2D and 3D), broadcast and broadcast add, softmax over axis 0, a middle axis, and the last axis, and LayerNorm, all compared with the independent test-local reference described above;
 - softmax stability and fixture parity;
 - LayerNorm against the manual formula and a fixture;
@@ -145,22 +154,49 @@ standard CPython 3.14 interpreter. If MSYS2's `python.exe` comes first on
 
 The benchmark is a smoke test, not a performance claim.
 
-Environment measured on 2026-12-06:
+Environment:
 
 | Item | Value |
 |------|-------|
 | CPU | AMD Ryzen 9 9955HX3D, 16 cores / 32 threads |
-| OS | Windows |
+| OS | Windows 11 10.0.26300 |
 | Compiler | GCC 16.1.0 (MSYS2 UCRT64) |
 | CMake | 4.3.4 |
-| Build | Release, `-O3`, no `-march=native` |
+| Build | Release, `-O3`, no `-march=native`; default build has OpenMP off |
 | Iterations | 20, after 3 warm-up runs |
+| Dates | before: 2026-12-06; after: 2026-12-07 |
 
-`ct_cli bench` measured:
+`ct_cli bench data/tiny.ctf 20 --env` prints the compiler, C++ standard,
+OpenMP state, and hardware thread count before the measurements. Each cell
+below is one independent process; the printed value is that process's median
+over 20 iterations. Three processes were run for the baseline, fourteen for the
+default build after cache blocking (across four passes on the same code), and
+three for the OpenMP build.
 
-- 256×256×256 matmul: median 12.922 ms, 2.597 GFLOP/s.
-- 32-token forward: median 0.485 ms, about 65,925 tokens/s.
+| Build | 256×256×256 matmul | GFLOP/s | 32-token forward |
+|-------|--------------------|---------|------------------|
+| Before, scalar `i-j-p` (2026-12-06) | 12.176 / 11.597 / 11.446 ms | 2.756 / 2.893 / 2.932 | 0.439 / 0.389 / 0.406 ms |
+| After, OpenMP off, first pass (2026-12-07) | 1.084 / 1.050 / 1.149 ms | 30.969 / 31.944 / 29.201 | 0.446 / 0.402 / 0.423 ms |
+| After, OpenMP off, later passes (2026-12-07) | 1.284 / 1.295 / 1.447 / 1.285 / 1.162 / 1.224 / 1.173 / 1.231 ms | 26.135 / 25.909 / 23.186 / 26.118 / 28.879 / 27.416 / 28.598 / 27.249 | 0.450 / 0.522 / 0.524 / 0.424 / 0.491 / 0.450 / 0.470 / 0.477 ms |
+| After, OpenMP off, final pass (2026-12-07) | 1.168 / 1.178 / 1.146 ms | 28.718 / 28.491 / 29.275 | 0.392 / 0.463 / 0.373 ms |
+| After, `CT_ENABLE_OPENMP=ON` (2026-12-07) | 0.723 / 0.759 / 0.729 ms | 46.378 / 44.215 / 46.053 | 0.461 / 0.461 / 0.438 ms |
 
-The model path is single-threaded; `std::thread::hardware_concurrency()` is
-printed for context only. Results will differ on other hardware and should be
-compared only under the same compiler, flags, and input sizes.
+The default build's observed matmul range is 1.050–1.447 ms
+(23.186–31.944 GFLOP/s), about 8–11× faster than the pre-change build over the
+same ranges. Its 32-token forward range is 61,068.702–85,836.910 tokens/s; the
+OpenMP build's matmul range is 0.723–0.759 ms (44.215–46.378 GFLOP/s). The
+spread is run-to-run variation on a shared machine, not a code change. These
+numbers are a smoke test, not a general performance claim. The OpenMP build
+used OpenMP 5.2 and was configured with:
+
+```
+cmake -S . -B build-openmp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCT_ENABLE_OPENMP=ON
+```
+
+Only disjoint output column tiles are parallel; each task writes its own
+columns. The blocked kernel is not a tuned kernel: it has no SIMD intrinsics,
+BLAS, GPU path, or autotuning, and 256×256×256 is the only measured size. The
+checksum line was identical across builds (`1413.892`), but it is a smoke
+check only; the regression suite is the correctness evidence. Results will
+differ on other hardware and should be compared only under the same compiler,
+flags, and input sizes.
