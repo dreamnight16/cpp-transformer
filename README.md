@@ -158,6 +158,10 @@ docs/              architecture, numeric checks, file format, reading path
 - The benchmark is a smoke test at one size, not a CPU performance study or a tuned kernel.
 - Broadcasting materializes its result. There is no zero-stride expanded view, and the autograd graph does not broadcast.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports should include the command, build configuration, and full output. Numerical changes need an independent reference and a stated tolerance.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

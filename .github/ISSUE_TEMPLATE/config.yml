@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Build and numerical checks
+    url: https://github.com/dreamnight16/cpp-transformer/blob/main/docs/numerics.md
+    about: Read the build options and the PyTorch comparison method before filing a numerical bug.
+  - name: Architecture and reading path
+    url: https://github.com/dreamnight16/cpp-transformer/blob/main/docs/architecture.md
+    about: Module boundaries, tensor layout, and the order to read the source.

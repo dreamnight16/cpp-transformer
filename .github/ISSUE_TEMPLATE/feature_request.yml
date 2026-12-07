@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a capability that fits the project's scope
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can you not do today, and what have you tried?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the mechanism and the affected module. Keep it within a readable CPU Transformer implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: How it can be verified
+      description: Name the reference, test, or benchmark that would prove it works.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing libraries or smaller changes that could solve the same problem.

@@ -1,0 +1,40 @@
+name: Bug report
+description: A build failure, wrong numerical result, or crash
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please reduce the problem to the smallest command or input that reproduces it.
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and output
+      description: Paste the exact command and the full error or wrong output.
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Build configuration
+      description: Default, AVX2, OpenMP, compiler, and CMake versions.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: For numerical issues, include the reference value and tolerance.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+      description: The smallest tensor shape, offset, stride, or sequence that fails.
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      description: CPU model and OS. Include the GPU only if the report involves CUDA tooling.
