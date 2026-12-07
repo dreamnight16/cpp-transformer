@@ -34,7 +34,7 @@ The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with
 - **Training**: `TrainableGPT` exposes every weight as an autograd leaf; `lm_loss` trains next-token prediction on a token sequence.
 - **Serialization**: CTF1 weight files and a small character-level vocabulary.
 - **CLI**: model inspection, generation, training, and a micro benchmark.
-- **Tests**: 38 tests, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, and all 30 parameter gradients.
+- **Tests**: 49 tests, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, all 30 parameter gradients, randomized shape/layout checks, and extreme-value contracts.
 
 The default geometry is deliberately small: vocabulary 64, context 32, 2 layers, 2 heads, 32 embedding dimensions, 16 dimensions per head. The whole model has 30,656 parameters.
 

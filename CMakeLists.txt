@@ -44,6 +44,7 @@ if(CT_BUILD_TESTS)
     tests/test_model.cpp
     tests/test_cache.cpp
     tests/test_train.cpp
+    tests/test_numerics.cpp
   )
   target_link_libraries(ct_tests PRIVATE ct)
   target_compile_definitions(ct_tests PRIVATE CT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

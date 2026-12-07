@@ -47,24 +47,75 @@ largest failing difference with its index.
 | Cache vs full forward (internal) | `1e-6` |
 | Training loss | `atol 2e-5` |
 | Every parameter gradient | `atol 2e-4`, `rtol 2e-3` |
+| Random matmul, 2D | `atol 3e-5`, `rtol 3e-5` |
+| Random matmul, batched 3D | `atol 4e-5`, `rtol 4e-5` |
+| Random broadcast copy | exact, `0` |
+| Random broadcast add | `atol 1e-6`, `rtol 1e-6` |
+| Random softmax | `atol 2e-6`, `rtol 2e-6` |
+| Random LayerNorm | `atol 5e-5`, `rtol 5e-5` |
 
 Tolerances account for different summation orders between the scalar C++ loops
 and PyTorch's vectorized kernels. They are not a substitute for checking shapes
 or behavior: every comparison first requires equal shapes and contiguous data.
 
+The randomized cases use deterministic xorshift32 seeds: matmul 2D
+`0x5eed1234` (12 cases), matmul 3D `0x0badf00d` (6), broadcast and add
+`0x13579bdf` (10), softmax `0x2468ace0` (12), and LayerNorm `0x0f1e2d3c`
+(10). Their reference lives in `tests/test_numerics.cpp` and uses logical
+`Tensor::at` indices with double-precision accumulation. It does not call the
+operator being tested or the broadcasting helper, so an indexing or
+accumulation error in those paths cannot hide behind a matching reference.
+Inputs are views sliced from a larger parent with one extra row and column per
+axis. Every view has a non-zero storage offset; when all of its extents exceed
+one, the inherited parent strides are not those of a contiguous tensor.
+
+## Extreme values
+
+The intended contract is:
+
+- Finite inputs produce finite outputs for softmax and LayerNorm. Matmul may
+  overflow to `+inf` or `-inf`; the result is returned unchanged so the caller
+  can detect it with `std::isfinite`, never clamped to a finite value.
+- NaN and infinity are not sanitized. A NaN propagates to the output, and an
+  infinite input produces a non-finite output or loss. Callers must validate
+  inputs before relying on a finite result.
+- Cross entropy over finite logits remains finite even when logits are close to
+  `FLT_MAX`; precision may be lost when the log-sum-exp and the target logit
+  nearly cancel.
+- All-tiny softmax logits (for example `1e-40`) normalize to a uniform
+  distribution because `exp()` of their differences rounds to one in float.
+  The test asserts finite, normalized output rather than an ordering that
+  cannot be represented.
+
+LayerNorm accumulates the row mean and variance in `double`. Before that
+change, a row of finite values near `FLT_MAX` overflowed the float sum to
+infinity and every output element became NaN. The regression test uses two rows
+of `3e38`; the first failure was
+`non-finite output at index 0 (nan)`, and the fixed result is zero for the
+constant row and `-1/+1` for the alternating row.
+
+Softmax addressed each output group as a contiguous run. That is only true
+when the softmax axis is the last one; for shape `[3,3]` and axis 0 the first
+failure was `max abs diff 1.000000 at index 5 (got 0.000000, expected
+1.000000)`. The fixed loop addresses the group through the output strides, and
+the randomized test covers axis 0, the last axis, and a middle axis of rank-3
+inputs.
+
 ## Test coverage
 
-The 38 tests cover:
+The 49 tests cover:
 
 - tensor construction, views, storage lifetime, offsets, and invalid shapes;
 - `broadcast_to` on singleton and non-contiguous dimensions, and broadcast `add` against hand-computed values;
 - matmul on contiguous, non-contiguous, and batched inputs;
+- randomized shapes and layouts for matmul (2D and 3D), broadcast and broadcast add, softmax over axis 0, a middle axis, and the last axis, and LayerNorm, all compared with the independent test-local reference described above;
 - softmax stability and fixture parity;
 - LayerNorm against the manual formula and a fixture;
 - GELU against the definition and a fixture;
 - linear and cross entropy fixtures;
+- extreme-value behavior for finite large and tiny inputs, NaN and infinity propagation, matmul overflow visibility, and finite cross entropy near `FLT_MAX`;
 - model geometry and every recorded activation;
-- KV cache equivalence, overrun rejection, and geometry checks;
+- KV cache equivalence at prefill lengths 1, 2, 4, and 6 with step-by-step decoding, reset determinism, overrun rejection, and geometry checks;
 - tokenizer UTF-8 round trip;
 - greedy generation determinism and bounds;
 - autograd gradient accumulation and an analytic linear gradient;

@@ -164,8 +164,18 @@ Tensor softmax(const Tensor& x, int64_t axis) {
       for (int64_t j = 0; j < n; ++j) max_value = std::max(max_value, row[j * stride]);
       float sum = 0.0f;
       for (int64_t j = 0; j < n; ++j) sum += std::exp(row[j * stride] - max_value);
-      float* out_row = po + (o * inner + in) * n;
-      for (int64_t j = 0; j < n; ++j) out_row[j] = std::exp(row[j * stride] - max_value) / sum;
+      // The output is contiguous, so the group's first element is addressed
+      // through the output strides; a group is not a contiguous run unless the
+      // softmax axis is the last one.
+      int64_t out_base = 0;
+      for (int64_t d = 0; d < x.rank(); ++d) {
+        if (d != axis) out_base += index[static_cast<size_t>(d)] * out.strides()[static_cast<size_t>(d)];
+      }
+      float* out_row = po + out_base;
+      const int64_t out_stride = out.strides()[static_cast<size_t>(axis)];
+      for (int64_t j = 0; j < n; ++j) {
+        out_row[j * out_stride] = std::exp(row[j * stride] - max_value) / sum;
+      }
     }
   }
   return out;
@@ -198,19 +208,23 @@ Tensor layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, flo
       base += index[static_cast<size_t>(axis)] * x.strides()[static_cast<size_t>(axis)];
     }
     const float* row = px + base;
-    float mean = 0.0f;
-    for (int64_t i = 0; i < d; ++i) mean += row[i * last_stride];
-    mean /= static_cast<float>(d);
-    float variance = 0.0f;
+    // Accumulate in double: a row of finite float values near FLT_MAX overflows
+    // a float sum to infinity, which would turn the normalized output into NaN.
+    double mean = 0.0;
+    for (int64_t i = 0; i < d; ++i) mean += static_cast<double>(row[i * last_stride]);
+    mean /= static_cast<double>(d);
+    double variance = 0.0;
     for (int64_t i = 0; i < d; ++i) {
-      const float diff = row[i * last_stride] - mean;
+      const double diff = static_cast<double>(row[i * last_stride]) - mean;
       variance += diff * diff;
     }
-    variance /= static_cast<float>(d);
-    const float inv_std = 1.0f / std::sqrt(variance + eps);
+    variance /= static_cast<double>(d);
+    const double inv_std = 1.0 / std::sqrt(variance + static_cast<double>(eps));
     float* out_row = po + r * d;
     for (int64_t i = 0; i < d; ++i) {
-      out_row[i] = (row[i * last_stride] - mean) * inv_std * pw[i] + pb[i];
+      const double normalized = (static_cast<double>(row[i * last_stride]) - mean) * inv_std;
+      out_row[i] = static_cast<float>(normalized * static_cast<double>(pw[i]) +
+                                      static_cast<double>(pb[i]));
     }
   }
   return out;
