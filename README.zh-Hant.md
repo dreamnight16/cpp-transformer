@@ -23,7 +23,7 @@
 | 字元級 Tokenizer | 已實作 |
 | 自動微分 | 已實作，全模型梯度與 PyTorch 比對 |
 | 訓練迴圈 | 已實作單序列訓練；無排程器、資料載入器或驗證集 |
-| SIMD、BLAS、CUDA | 尚未實作 |
+| SIMD、BLAS、CUDA | AVX2/FMA 行核心可選（預設關閉）；BLAS 與 CUDA 尚未實作 |
 | 量化 | 尚未實作 |
 
 倉庫中的 `data/tiny.ctf` 權重是隨機初始化。生成結果因此是任意文字，只說明推理流程可以運作，不代表語言品質。下方的訓練範例會在 32 token 語料上過擬合，可在地端重現。
@@ -31,7 +31,7 @@
 ## 已實作內容
 
 - **張量**：shape、stride、儲存位移、共享所有權，以及 `reshape`、`transpose`、`slice` 產生的視圖。`broadcast_to` 與二元 `add` 支援右對齊廣播；廣播結果是連續副本，不是零 stride 視圖。
-- **算子**：矩陣乘（2D 與同 batch 3D，支援非連續輸入，依輸出欄與 K 維分塊，可選對獨立輸出分塊啟用 OpenMP）、加法、精確 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
+- **算子**：矩陣乘（2D 與同 batch 3D，支援非連續輸入，依輸出欄與 K 維分塊，可選對獨立輸出分塊啟用 OpenMP，可選 AVX2/FMA 行核心）、加法、精確 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
 - **模型**：2 層 decoder-only Transformer，pre-LN 結構，可學習位置編碼，2 個注意力頭，GELU 前饋網路，輸出頭不共享詞嵌入權重。
 - **推理**：整段前向、KV Cache 增量解碼、貪心生成。
 - **自動微分**：在每次前向時重建的計算圖上做反向模式求導，重複 `backward` 可累積梯度，Adam 優化器含偏差修正。
@@ -62,6 +62,8 @@ cmake --build build
 ```
 
 `CT_ENABLE_OPENMP` 預設關閉。設定時加 `-DCT_ENABLE_OPENMP=ON` 可平行化互不重疊的矩陣乘輸出分塊；模型其餘路徑仍為單執行緒。
+
+`CT_ENABLE_AVX2` 也預設關閉。開啟後矩陣乘的行核心使用 AVX2/FMA intrinsics，產生的二進位要求 CPU 支援 AVX2；欄尾仍走純量迴圈，同一套測試會同時跑兩種建置。
 
 ### 查看模型資訊
 
@@ -106,7 +108,7 @@ saved build/trained.ctf
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-基準輸出 256×256×256 矩陣乘速率與 32 token 前向速率；加 `--env` 還會輸出編譯器、C++ 標準、OpenMP 狀態與硬體執行緒數。在 AMD Ryzen 9 9955HX3D、GCC 16.1.0、`-O3` 下，分塊前為 11.4–12.2 ms（2.8–2.9 GFLOP/s）；分塊後預設建置 14 次獨立執行為 1.05–1.45 ms（23.2–31.9 GFLOP/s），波動來自共享機器的執行間差異。`CT_ENABLE_OPENMP=ON` 時為 0.72–0.76 ms（44.2–46.4 GFLOP/s）。各建置的 32 token 前向在 6.1 萬–8.6 萬 tokens/s 區間，改變的是矩陣乘。這仍是單一尺寸的冒煙測試，不是調校後的 kernel；原始執行、機器資訊與方法見 `docs/numerics.md`。
+基準輸出 256×256×256 矩陣乘速率與 32 token 前向速率；加 `--env` 還會輸出編譯器、C++ 標準、OpenMP 狀態與硬體執行緒數。在 AMD Ryzen 9 9955HX3D、GCC 16.1.0、`-O3` 下，分塊前為 11.4–12.2 ms（2.8–2.9 GFLOP/s）；分塊後預設建置 14 次獨立執行為 1.05–1.45 ms（23.2–31.9 GFLOP/s），波動來自共享機器的執行間差異。`CT_ENABLE_OPENMP=ON` 時為 0.72–0.76 ms（44.2–46.4 GFLOP/s）。之後以每組 3 個程序、500 次迭代複測：預設建置 1.11–1.27 ms（26.4–30.3 GFLOP/s），`CT_ENABLE_AVX2=ON` 為 0.84–0.87 ms（38.7–40.1），`CT_ENABLE_OPENMP=ON` 為 0.66–0.75 ms（44.9–50.8），兩者同時開啟為 0.56–0.60 ms（55.6–59.5）。32 token 前向在 6.3 萬–8.3 萬 tokens/s 區間，改變的是矩陣乘。這仍是單一尺寸的冒煙測試，不是調校後的 kernel；原始執行、機器資訊與方法見 `docs/numerics.md`。
 
 ## 數值驗證
 
@@ -140,7 +142,7 @@ docs/              架構、數值驗證、檔案格式、閱讀路徑
 
 ## 已知限制
 
-- 僅 CPU；迴圈實作，矩陣乘做快取分塊，可選 OpenMP 且只作用於矩陣乘（預設關閉）；沒有 SIMD、BLAS 或 CUDA 路徑。
+- 僅 CPU；矩陣乘做快取分塊，可選 AVX2/FMA 行核心（預設關閉）。AVX2 建置要求 CPU 支援 AVX2 與 FMA；沒有 BLAS 或 CUDA 路徑。
 - 訓練是命令列裡的單序列迴圈，沒有資料載入器、學習率排程、梯度裁剪、驗證集或斷點續訓。專案不聲稱自己是訓練框架。
 - 只有字元級 Tokenizer，沒有 BPE 或 SentencePiece。
 - 只有一種結構。LayerNorm 位置、位置編碼與激活函數固定，文件見 `docs/architecture.md`。

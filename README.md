@@ -23,7 +23,7 @@ The project exists to make the mechanics of a GPT-style model explicit: strided 
 | Character tokenizer | Implemented |
 | Autograd | Implemented; full-model gradients compared against PyTorch |
 | Training loop | Implemented for one sequence; no scheduler, data loader, or validation split |
-| SIMD, BLAS, CUDA | Not implemented |
+| SIMD, BLAS, CUDA | Optional AVX2/FMA row kernel (off by default); BLAS and CUDA not implemented |
 | Quantization | Not implemented |
 
 The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with those weights produces arbitrary text; it demonstrates the pipeline, not language quality. The training demo below overfits a 32-token corpus and can be regenerated locally.
@@ -31,7 +31,7 @@ The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with
 ## What is implemented
 
 - **Tensor** with shape, strides, storage offset, shared ownership, and views from `reshape`, `transpose`, and `slice`. Right-aligned broadcasting is available through `broadcast_to` and binary `add`; broadcast results are contiguous copies, not zero-stride views.
-- **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed, cache-blocked over output columns and K, optional OpenMP over independent output tiles), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
+- **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed, cache-blocked over output columns and K, optional OpenMP over independent output tiles, optional AVX2/FMA row kernel), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
 - **Model**: 2-layer decoder-only Transformer, pre-layer-norm blocks, learned position embeddings, 2 attention heads, GELU feed-forward network, untied output head.
 - **Inference**: full-sequence forward, KV-cache decoding, greedy generation.
 - **Autograd**: reverse-mode differentiation over a dynamically rebuilt graph, gradient accumulation through repeated `backward` calls, and an Adam optimizer with bias correction.
@@ -62,6 +62,8 @@ cmake --build build
 ```
 
 `CT_ENABLE_OPENMP` is off by default. To parallelize independent matrix-multiplication output tiles, configure with `-DCT_ENABLE_OPENMP=ON`; the rest of the model path stays single-threaded.
+
+`CT_ENABLE_AVX2` is also off by default. It compiles the matrix-multiplication row kernel with AVX2/FMA intrinsics; the resulting binary requires an AVX2 CPU. The column tail stays scalar, and the same tests run against both builds.
 
 ### Inspect the model
 
@@ -115,7 +117,7 @@ Generation from `build/trained.ctf` continues the corpus it memorized: `hello wo
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate; `--env` also prints the compiler, C++ standard, OpenMP state, and hardware thread count. On an AMD Ryzen 9 9955HX3D with GCC 16.1.0 and `-O3`, the pre-change build measured 11.4–12.2 ms (2.8–2.9 GFLOP/s). After cache blocking, fourteen independent runs of the default build measured 1.05–1.45 ms (23.2–31.9 GFLOP/s); the spread is run-to-run variation on a shared machine. Runs with `CT_ENABLE_OPENMP=ON` measured 0.72–0.76 ms (44.2–46.4 GFLOP/s). The 32-token forward stayed in a 61k–86k tokens/s range across builds; matrix multiplication is the part that changed. This is still a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
+The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate; `--env` also prints the compiler, C++ standard, OpenMP state, and hardware thread count. On an AMD Ryzen 9 9955HX3D with GCC 16.1.0 and `-O3`, the pre-change build measured 11.4–12.2 ms (2.8–2.9 GFLOP/s). After cache blocking, fourteen independent runs of the default build measured 1.05–1.45 ms (23.2–31.9 GFLOP/s); the spread is run-to-run variation on a shared machine. Runs with `CT_ENABLE_OPENMP=ON` measured 0.72–0.76 ms (44.2–46.4 GFLOP/s). A later 500-iteration comparison, three processes per build, measured 1.11–1.27 ms (26.4–30.3 GFLOP/s) for the default build, 0.84–0.87 ms (38.7–40.1) with `CT_ENABLE_AVX2=ON`, 0.66–0.75 ms (44.9–50.8) with `CT_ENABLE_OPENMP=ON`, and 0.56–0.60 ms (55.6–59.5) with both. The 32-token forward stayed in a 63k–83k tokens/s range. Matrix multiplication is the part that changed. This is still a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
 
 ## Numerical verification
 
@@ -149,7 +151,7 @@ docs/              architecture, numeric checks, file format, reading path
 
 ## Known limitations
 
-- CPU only; loop-based kernels with cache-blocked matmul and optional OpenMP for matmul only (default off); no SIMD, BLAS, or CUDA path.
+- CPU only; loop-based kernels with cache-blocked matmul and optional AVX2/FMA (default off). The AVX2 build requires a CPU with AVX2 and FMA; there is no BLAS or CUDA path.
 - Training is a single-sequence loop in the CLI. There is no data loader, learning-rate schedule, gradient clipping, validation split, or checkpoint resume; the project does not claim to be a training framework.
 - Character-level tokenizer only; there is no BPE or SentencePiece integration.
 - One architecture variant. Layer norm placement, position encoding, and activation are fixed and documented in `docs/architecture.md`.

@@ -163,7 +163,7 @@ Environment:
 | Compiler | GCC 16.1.0 (MSYS2 UCRT64) |
 | CMake | 4.3.4 |
 | Build | Release, `-O3`, no `-march=native`; default build has OpenMP off |
-| Iterations | 20, after 3 warm-up runs |
+| Iterations | first pass: 20; AVX2 comparison: 500, after 3 warm-up runs |
 | Dates | before: 2026-12-06; after: 2026-12-07 |
 
 `ct_cli bench data/tiny.ctf 20 --env` prints the compiler, C++ standard,
@@ -194,9 +194,41 @@ cmake -S . -B build-openmp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCT_ENABLE_OPENM
 ```
 
 Only disjoint output column tiles are parallel; each task writes its own
-columns. The blocked kernel is not a tuned kernel: it has no SIMD intrinsics,
-BLAS, GPU path, or autotuning, and 256×256×256 is the only measured size. The
-checksum line was identical across builds (`1413.892`), but it is a smoke
-check only; the regression suite is the correctness evidence. Results will
-differ on other hardware and should be compared only under the same compiler,
-flags, and input sizes.
+columns. The blocked kernel is not a tuned kernel: the default build has no SIMD
+intrinsics, and no build has BLAS, a GPU path, or autotuning. 256×256×256 is the
+only measured size. The checksum line was identical across builds (`1413.892`),
+but it is a smoke check only; the regression suite is the correctness evidence.
+Results will differ on other hardware and should be compared only under the same
+compiler, flags, and input sizes.
+
+### AVX2 and OpenMP comparison, 500 iterations
+
+The optional AVX2/FMA row kernel was measured in four builds with the same
+compiler and machine, 500 iterations after 3 warm-ups in each process, three
+processes per build. `CT_ENABLE_AVX2` and `CT_ENABLE_OPENMP` are independent
+options; the first and third builds below disable both, the second enables only
+AVX2, the fourth enables both.
+
+```
+cmake -S . -B build-base2     -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build-simd      -G Ninja -DCMAKE_BUILD_TYPE=Release -DCT_ENABLE_AVX2=ON
+cmake -S . -B build-omp       -G Ninja -DCMAKE_BUILD_TYPE=Release -DCT_ENABLE_OPENMP=ON
+cmake -S . -B build-simd-omp  -G Ninja -DCMAKE_BUILD_TYPE=Release -DCT_ENABLE_AVX2=ON -DCT_ENABLE_OPENMP=ON
+```
+
+| Build | 256×256×256 matmul | GFLOP/s | 32-token forward |
+|-------|--------------------|---------|------------------|
+| Default, no AVX2, no OpenMP | 1.108 / 1.197 / 1.273 ms | 30.270 / 28.044 / 26.359 | 0.453 / 0.409 / 0.415 ms |
+| `CT_ENABLE_AVX2=ON` | 0.867 / 0.837 / 0.838 ms | 38.697 / 40.113 / 40.036 | 0.415 / 0.410 / 0.400 ms |
+| `CT_ENABLE_OPENMP=ON` | 0.660 / 0.684 / 0.746 ms | 50.817 / 49.020 / 44.949 | 0.434 / 0.508 / 0.495 ms |
+| AVX2 and OpenMP | 0.564 / 0.604 / 0.573 ms | 59.494 / 55.591 / 58.559 | 0.429 / 0.438 / 0.386 ms |
+
+AVX2 alone is about 1.43× the default build's matmul rate; AVX2 plus OpenMP is
+about 2.09× the default and 1.19× the OpenMP-only build. FMA changes the
+rounding of the fused multiply-add relative to the scalar loop, so results are
+not bit-identical by construction. Both SIMD builds pass the full 52-test suite,
+including the random-layout, offset-view, and PyTorch-comparison cases, under
+the existing tolerances. The checksum for the default and AVX2 builds was
+`30920.941` in this run. An earlier `build-avx2` directory had been configured
+with OpenMP on; its numbers are excluded here because the options were not
+isolated.

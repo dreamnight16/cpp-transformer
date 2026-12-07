@@ -8,6 +8,11 @@
 #include <string>
 #include <vector>
 
+#if (defined(__AVX2__) && defined(__FMA__)) || (defined(_M_AVX2) && defined(_MSC_VER))
+#include <immintrin.h>
+#define CT_MATMUL_AVX2 1
+#endif
+
 namespace ct {
 namespace {
 
@@ -50,6 +55,21 @@ std::vector<int64_t> broadcast_shape(const Tensor& a, const Tensor& b) {
 constexpr int64_t kMatmulNBlock = 64;
 constexpr int64_t kMatmulKBlock = 128;
 
+#if defined(CT_MATMUL_AVX2)
+// One row of the output tile is contiguous, so the eight-wide loop only has to
+// handle the column tail. a is broadcast once per k step; b is already packed.
+inline void matmul_row_avx2(float* out, const float* b_tile, float av, int64_t bn) {
+  const __m256 avv = _mm256_set1_ps(av);
+  int64_t jj = 0;
+  for (; jj + 8 <= bn; jj += 8) {
+    __m256 acc = _mm256_loadu_ps(out + jj);
+    acc = _mm256_fmadd_ps(avv, _mm256_loadu_ps(b_tile + jj), acc);
+    _mm256_storeu_ps(out + jj, acc);
+  }
+  for (; jj < bn; ++jj) out[jj] += av * b_tile[jj];
+}
+#endif
+
 void matmul_blocked(const float* pa, int64_t a_batch, int64_t a_row, int64_t a_col,
                     const float* pb, int64_t b_batch, int64_t b_row, int64_t b_col,
                     float* po, int64_t batch, int64_t m, int64_t n, int64_t k) {
@@ -82,7 +102,11 @@ void matmul_blocked(const float* pa, int64_t a_batch, int64_t a_row, int64_t a_c
         for (int64_t pp = 0; pp < bk; ++pp) {
           const float av = a_values[(p0 + pp) * a_col];
           const float* b_tile = packed.data() + pp * bn;
+#if defined(CT_MATMUL_AVX2)
+          matmul_row_avx2(out_row, b_tile, av, bn);
+#else
           for (int64_t jj = 0; jj < bn; ++jj) out_row[jj] += av * b_tile[jj];
+#endif
         }
       }
     }
