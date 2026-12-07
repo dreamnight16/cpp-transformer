@@ -23,7 +23,7 @@ C++20 でスクラッチから実装した decoder-only Transformer です。一
 | 文字単位 tokenizer | 実装済み |
 | 自動微分 | 実装済み。モデル全体の勾配を PyTorch と比較 |
 | 学習ループ | 単一系列の学習を実装。scheduler、data loader、validation split はなし |
-| SIMD、BLAS、CUDA | 実行時ディスパッチの AVX2/FMA 行カーネル（スカラーへフォールバック）。BLAS と CUDA は未実装 |
+| SIMD、BLAS、CUDA | 実行時ディスパッチの AVX2/FMA 行カーネル（スカラーへフォールバック）。安全に表現できる 2D/3D 行列積には任意で CBLAS バックエンドを使用。CUDA は未実装 |
 | 量子化 | 未実装 |
 
 リポジトリ内の `data/tiny.ctf` はランダム初期化です。この重みでの生成結果は任意の文字列であり、推論経路が動くことの確認であって、言語品質を示すものではありません。以下の学習デモは 32 token のコーパスに過適合し、ローカルで再現できます。
@@ -31,14 +31,14 @@ C++20 でスクラッチから実装した decoder-only Transformer です。一
 ## 実装済みの内容
 
 - **テンソル**：shape、stride、storage offset、共有所有権、および `reshape`、`transpose`、`slice` が返すビュー。`broadcast_to` と二項 `add` は右寄せのブロードキャストに対応する。結果は連続コピーで、stride 0 のビューではない。
-- **演算**：行列積（2D と同一 batch の 3D、非連続入力に対応。出力列と K 次元でキャッシュブロック化し、独立した出力タイルに限り OpenMP を任意で使用。実行時に選択する AVX2/FMA 行カーネルとスカラーへのフォールバック）、加算、厳密な GELU（erf 形式）、softmax、LayerNorm、Linear、平均 cross entropy。
+- **演算**：行列積（2D と同一 batch の 3D、非連続入力に対応。出力列と K 次元でキャッシュブロック化し、独立した出力タイルに限り OpenMP を任意で使用。実行時に選択する AVX2/FMA 行カーネルとスカラーへのフォールバック。連続で安全に表現できる入力は任意で CBLAS を使用）、加算、厳密な GELU（erf 形式）、softmax、LayerNorm、Linear、平均 cross entropy。
 - **モデル**：2 層 decoder-only Transformer、pre-LN、学習可能な位置埋め込み、2 attention head、GELU feed-forward、出力 head は埋め込みと重みを共有しない。
 - **推論**：全系列 forward、KV cache による逐次 decoding、greedy 生成。
 - **自動微分**：forward のたびに再構築する計算グラフ上の逆方向微分。`backward` の繰り返しで勾配を累積でき、Adam はバイアス補正を行う。
 - **学習**：`TrainableGPT` は全重みを自動微分の葉ノードとして公開し、`lm_loss` が token 列の次 token 予測を学習する。
 - **シリアライズ**：CTF1 重み形式と文字単位語彙。
 - **CLI**：モデル情報、生成、学習、簡易ベンチマーク。
-- **テスト**：1 回の実行で 53 件。演算、モデル中間活性、学習損失、全 30 パラメータの勾配の PyTorch 比較に加え、ランダムな shape・レイアウトの検査、ブロック経路の複数ブロックと境界形状の検査、極値の契約検査を含む。CTest は既定のディスパッチ、強制スカラー、不正な `CT_DISABLE_AVX2` 値の 3 通りで同じスイートを実行する。
+- **テスト**：1 回の実行で 56 件。演算、モデル中間活性、学習損失、全 30 パラメータの勾配の PyTorch 比較に加え、ランダムな shape・レイアウトの検査、ブロック経路の複数ブロックと境界形状の検査、BLAS 経路の適用判定・フォールバック・数値比較、極値の契約検査を含む。CTest は既定のディスパッチ、強制スカラー、不正な `CT_DISABLE_AVX2` 値の 3 通りで同じスイートを実行する。BLAS ビルドでもこの 3 通りをすべて通す必要がある。
 
 既定の構成は意図的に小さくしています。語彙 64、コンテキスト 32、2 層、2 head、埋め込み次元 32、head あたり 16 次元、パラメータ数 30,656 です。
 
@@ -64,6 +64,8 @@ cmake --build build
 `CT_ENABLE_OPENMP` は既定でオフです。`-DCT_ENABLE_OPENMP=ON` を付けると、互いに重ならない行列積の出力タイルを並列化します。モデルのその他の経路は単一スレッドのままです。
 
 `CT_ENABLE_AVX2` は既定でオンです。AVX2/FMA 用の独立した翻訳単位をビルドし、実行時に選択します。バイナリの残りは baseline ISA のままなので、AVX2 がないマシンでも既定ビルドは動作し、スカラーカーネルへフォールバックします。`CT_ENABLE_AVX2=OFF` は AVX2 ユニットを完全に省略します。コンパイラまたはターゲットが `-mavx2 -mfma`（または `/arch:AVX2`）を受け付けない場合、CMake は状態メッセージを出してスカラーのみをビルドします。AVX2 マシンで A/B 検証するときは `CT_DISABLE_AVX2=1` でスカラーカーネルを強制できます。真値は `1/true/yes/on`、偽値は `0/false/no/off`（大文字小文字を区別しない）で、それ以外の空でない値は警告付きで無視されます。PowerShell では `$env:CT_DISABLE_AVX2=1` を使います。既存の build ディレクトリはキャッシュされたオプション値を保持するため、アップグレード後は `-DCT_ENABLE_AVX2=ON` で再設定するか、新しい build ディレクトリを使用してください。
+
+`CT_ENABLE_BLAS` は既定でオフで、既定ビルドは BLAS をリンクしません。オンにすると CMake は `cblas.h` と OpenBLAS/CBLAS ライブラリを必須にし、見つからない場合は設定段階で明確にエラーを出します。MSYS2 UCRT64 では `-DCMAKE_PREFIX_PATH=C:/path/to/msys64/ucrt64` を指定します。対応パッケージは `mingw-w64-ucrt-x86_64-openblas` です。オフセット 0、行優先で連続、stride を安全に表現できる 2D/3D 入力は `cblas_sgemm` を使います。非連続、オフセット付き、転置、その他安全に表現できない入力は AVX2/スカラー経路のままです。有効時は BLAS を先に試し、`CT_DISABLE_AVX2` はフォールバック経路だけに影響します。OpenBLAS は BSD-3-Clause ライセンスで、インポートライブラリ経由でリンクし、実行時には `libopenblas.dll` が必要です。
 
 ### モデル情報
 
@@ -108,12 +110,14 @@ saved build/trained.ctf
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-256×256×256 の行列積と、32 token の forward 速度を出力します。`--env` を付けるとコンパイラ、C++ 標準、OpenMP の状態、ハードウェアスレッド数、選択中の行列積カーネルも表示します。AMD Ryzen 9 9955HX3D、GCC 16.1.0、Windows 11、`-O3`、OpenMP オフの条件で、同じ既定バイナリを 3 プロセス実行し（各実行は 3 回のウォームアップ後に 50 反復）、次の結果を得ました。
+256×256×256 の行列積と、32 token の forward 速度を出力します。`--env` を付けるとコンパイラ、C++ 標準、OpenMP の状態、ハードウェアスレッド数、BLAS 対応状況、フォールバック行列積カーネルも表示します。AMD Ryzen 9 9955HX3D、GCC 16.1.0、Windows 11、`-O3`、OpenMP オフの条件で、2 つのクリーンビルドを各 3 プロセス実行し（各実行は 3 回のウォームアップ後に 50 反復）、次の結果を得ました。
 
-- 実行時ディスパッチの AVX2 カーネル：各実行の中央値 0.701–0.757 ms、44.34–47.89 GFLOP/s。3 つの中央値の中央値は 0.754 ms、44.49 GFLOP/s。
-- `CT_DISABLE_AVX2=1` のスカラーカーネル：各実行の中央値 1.124–1.147 ms、29.26–29.84 GFLOP/s。3 つの中央値の中央値は 1.130 ms、29.70 GFLOP/s。
+| ビルド | 各実行の中央値 | GFLOP/s | 中央値の中央値 |
+|--------|----------------|---------|----------------|
+| 既定、BLAS オフ（実行時 AVX2） | 0.893 / 0.822 / 0.793 ms | 37.55 / 40.83 / 42.31 | 0.822 ms / 40.83 |
+| `CT_ENABLE_BLAS=ON`、OpenBLAS 0.3.33 | 0.240 / 0.330 / 0.293 ms | 139.75 / 101.71 / 114.52 | 0.293 ms / 114.52 |
 
-6 回すべて checksum は 3258.091 でした。32 token の forward は両経路とも 7.6 万–8.8 万 tokens/s に収まり、これは文脈情報であり高速化の主張には使いません。単一サイズのスモークテストであり、調整済み kernel ではありません。生の実行結果、マシン情報、方法は `docs/numerics.md` にあります。
+6 回すべて checksum は 3258.091 でした。32 token の forward は両ビルドとも 6.6 万–7.5 万 tokens/s に収まり、これは文脈情報であり高速化の主張には使いません。単一サイズのスモークテストであり、調整済み kernel ではありません。生の実行結果、マシン情報、方法は `docs/numerics.md` にあります。
 
 ## 数値検証
 
@@ -147,7 +151,7 @@ docs/              アーキテクチャ、数値検証、ファイル形式、�
 
 ## 既知の制限
 
-- CPU のみ。行列積はキャッシュブロック化し、実行時ディスパッチの AVX2/FMA カーネル（スカラーへフォールバック）を備える。`CT_DISABLE_AVX2=1` はスカラーを強制し、`CT_ENABLE_AVX2=OFF` は AVX2 コードを省略する。AVX-512、BLAS、CUDA の経路はない。
+- CPU のみ。行列積はキャッシュブロック化し、実行時ディスパッチの AVX2/FMA カーネル（スカラーへフォールバック）と、安全に表現できる連続 2D/3D 入力向けの任意の OpenBLAS/CBLAS を備える。`CT_DISABLE_AVX2=1` はスカラーへのフォールバックを強制し、`CT_ENABLE_AVX2=OFF` は AVX2 コードを省略する。`CT_ENABLE_BLAS=OFF` が既定で BLAS 依存を外す。AVX-512 と CUDA の経路はない。非連続、オフセット付き、転置入力は常にフォールバック経路を使う。
 - 学習は CLI 内の単一系列ループです。data loader、learning rate scheduler、gradient clipping、validation split、checkpoint resume はありません。学習フレームワークではありません。
 - tokenizer は文字単位のみで、BPE や SentencePiece は未対応。
 - アーキテクチャは 1 種類のみ。LayerNorm の位置、位置エンコーディング、活性化関数は固定で、`docs/architecture.md` に記載しています。
@@ -160,4 +164,4 @@ docs/              アーキテクチャ、数値検証、ファイル形式、�
 
 ## ライセンス
 
-MIT。[LICENSE](LICENSE) を参照してください。
+MIT。[LICENSE](LICENSE) を参照してください。任意の OpenBLAS 依存は独自の BSD-3-Clause ライセンスで提供されます。許諾できる場合のみ有効にしてください。

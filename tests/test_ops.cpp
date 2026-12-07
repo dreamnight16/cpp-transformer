@@ -70,6 +70,29 @@ CT_TEST(matmul_dispatch_matches_environment) {
   CHECK(std::string(ct::matmul_kernel_name()) == (expect_avx2 ? "avx2" : "scalar"));
 }
 
+CT_TEST(matmul_blas_eligibility_matches_layout) {
+  Tensor a = Tensor::from_data({2, 3}, {1, 2, 3, 4, 5, 6});
+  Tensor b = Tensor::from_data({3, 4}, {1, 0, 2, 0, 0, 1, 0, 2, 2, 0, 0, 1});
+  CHECK(ct::matmul_blas_eligible(a, b) == ct::matmul_blas_supported());
+
+  Tensor a_t = a.transpose(0, 1);
+  Tensor b_for_a_t = Tensor::from_data({2, 2}, {1, 0, 0, 1});
+  CHECK(!ct::matmul_blas_eligible(a_t, b_for_a_t));
+
+  Tensor parent = Tensor::zeros({4, 3});
+  Tensor offset = parent.slice(0, 1, 3);
+  CHECK(offset.is_contiguous());
+  CHECK(offset.offset() > 0);
+  CHECK(!ct::matmul_blas_eligible(offset, b));
+
+  Tensor a3 = Tensor::zeros({2, 2, 3});
+  Tensor b3 = Tensor::zeros({2, 3, 4});
+  CHECK(ct::matmul_blas_eligible(a3, b3) == ct::matmul_blas_supported());
+  Tensor parent3 = Tensor::zeros({3, 2, 3});
+  Tensor offset3 = parent3.slice(0, 1, 3);
+  CHECK(!ct::matmul_blas_eligible(offset3, b3));
+}
+
 CT_TEST(matmul_rejects_mismatched_shapes) {
   Tensor a = Tensor::zeros({2, 3});
   Tensor b = Tensor::zeros({4, 2});

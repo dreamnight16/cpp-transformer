@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -372,6 +373,70 @@ CT_TEST(matmul_block_boundaries_match_naive_reference) {
                                 "matmul boundary shape=" + shape_string({m, k}) + "x" +
                                     shape_string({k, n}));
   }
+}
+
+CT_TEST(blas_contiguous_2d_3d_match_naive_reference) {
+  if (!ct::matmul_blas_supported()) return;
+  Rng rng(0xb1a5c0deu);
+  for (int64_t case_index = 0; case_index < 6; ++case_index) {
+    const int64_t m = rng.range(1, 17);
+    const int64_t k = rng.range(1, 17);
+    const int64_t n = rng.range(1, 17);
+    Tensor a = Tensor::from_data({m, k}, random_values(rng, m * k, -1.5f, 1.5f));
+    Tensor b = Tensor::from_data({k, n}, random_values(rng, k * n, -1.5f, 1.5f));
+    CHECK(ct::matmul_blas_eligible(a, b));
+    const Tensor got = ct::matmul(a, b);
+    const Tensor want = naive_matmul_2d(a, b);
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (int64_t i = 0; i < got.size(); ++i) {
+      const double diff = std::fabs(static_cast<double>(got.data()[i]) - want.data()[i]);
+      max_abs = std::max(max_abs, diff);
+      max_rel = std::max(max_rel, diff / std::max(1e-9, std::fabs(static_cast<double>(want.data()[i]))));
+    }
+    std::printf("[INFO] BLAS 2D case=%lld shape=[%lld,%lld]x[%lld,%lld] max_abs=%g max_rel=%g\n",
+                static_cast<long long>(case_index), static_cast<long long>(m),
+                static_cast<long long>(k), static_cast<long long>(k),
+                static_cast<long long>(n), max_abs, max_rel);
+    ct::test::check_tensor_near(got, want, 1e-4f, 1e-4f,
+                                "BLAS 2d case=" + std::to_string(case_index) + " shape=" +
+                                    shape_string({m, k}) + "x" + shape_string({k, n}));
+  }
+  for (int64_t case_index = 0; case_index < 3; ++case_index) {
+    const int64_t batch = rng.range(1, 4);
+    const int64_t m = rng.range(1, 9);
+    const int64_t k = rng.range(1, 9);
+    const int64_t n = rng.range(1, 9);
+    Tensor a = Tensor::from_data({batch, m, k}, random_values(rng, batch * m * k, -1.5f, 1.5f));
+    Tensor b = Tensor::from_data({batch, k, n}, random_values(rng, batch * k * n, -1.5f, 1.5f));
+    CHECK(ct::matmul_blas_eligible(a, b));
+    const Tensor got = ct::matmul(a, b);
+    const Tensor want = naive_matmul_3d(a, b);
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (int64_t i = 0; i < got.size(); ++i) {
+      const double diff = std::fabs(static_cast<double>(got.data()[i]) - want.data()[i]);
+      max_abs = std::max(max_abs, diff);
+      max_rel = std::max(max_rel, diff / std::max(1e-9, std::fabs(static_cast<double>(want.data()[i]))));
+    }
+    std::printf("[INFO] BLAS 3D case=%lld shape=[%lld,%lld,%lld] max_abs=%g max_rel=%g\n",
+                static_cast<long long>(case_index), static_cast<long long>(batch),
+                static_cast<long long>(m), static_cast<long long>(k), max_abs, max_rel);
+    ct::test::check_tensor_near(got, want, 1e-4f, 1e-4f,
+                                "BLAS 3d case=" + std::to_string(case_index) + " shape=" +
+                                    shape_string({batch, m, k}) + "x" +
+                                    shape_string({batch, k, n}));
+  }
+}
+
+CT_TEST(blas_contiguous_extreme_values_keep_contract) {
+  if (!ct::matmul_blas_supported()) return;
+  Tensor a = Tensor::from_data({2, 2}, {std::numeric_limits<float>::max(), 0.0f, 0.0f,
+                                        std::numeric_limits<float>::max()});
+  Tensor b = Tensor::from_data({2, 2}, {2.0f, 0.0f, 0.0f, 2.0f});
+  CHECK(ct::matmul_blas_eligible(a, b));
+  const Tensor got = ct::matmul(a, b);
+  CHECK(!all_finite(got));
 }
 
 CT_TEST(random_broadcast_and_add_views_match_naive_reference) {

@@ -18,6 +18,13 @@ Tensor matmul(const Tensor& a, const Tensor& b);
 bool matmul_avx2_supported();
 const char* matmul_kernel_name();
 
+// Compile-time BLAS availability and a diagnostic predicate for the exact
+// layout accepted by the CBLAS branch: contiguous, zero-offset 2D/3D tensors
+// whose row-major strides are expressible by cblas_sgemm. When false, matmul
+// uses the AVX2/scalar blocking path.
+bool matmul_blas_supported();
+bool matmul_blas_eligible(const Tensor& a, const Tensor& b);
+
 // Elementwise add. Dimensions are right-aligned and size-1 axes broadcast
 // against the other operand, as in NumPy and PyTorch.
 Tensor add(const Tensor& a, const Tensor& b);

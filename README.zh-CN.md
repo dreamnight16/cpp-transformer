@@ -23,7 +23,7 @@
 | 字符级 Tokenizer | 已实现 |
 | 自动微分 | 已实现，全模型梯度与 PyTorch 对拍 |
 | 训练循环 | 已实现单序列训练；无调度器、数据加载器或验证集 |
-| SIMD、BLAS、CUDA | 运行时派发的 AVX2/FMA 行内核（标量回退）；BLAS 与 CUDA 未实现 |
+| SIMD、BLAS、CUDA | 运行时派发的 AVX2/FMA 行内核（标量回退）；可选 CBLAS 后端处理可安全表达的 2D/3D 矩阵乘；CUDA 未实现 |
 | 量化 | 未实现 |
 
 仓库中的 `data/tiny.ctf` 权重是随机初始化得到的。用它生成的结果是任意文本，只能说明推理链路工作，不代表语言质量。下面的训练示例会在 32 token 语料上过拟合，可本地复现。
@@ -31,14 +31,14 @@
 ## 已实现内容
 
 - **张量**：shape、stride、存储偏移、共享所有权，以及 `reshape`、`transpose`、`slice` 产生的视图。`broadcast_to` 与二元 `add` 支持右对齐广播；广播结果是连续副本，不是零 stride 视图。
-- **算子**：矩阵乘（2D 与同 batch 3D，支持非连续输入，按输出列与 K 维分块，可选对独立输出分块启用 OpenMP，运行时派发 AVX2/FMA 行内核并以标量路径回退）、加法、精确 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
+- **算子**：矩阵乘（2D 与同 batch 3D，支持非连续输入，按输出列与 K 维分块，可选对独立输出分块启用 OpenMP，运行时派发 AVX2/FMA 行内核并以标量路径回退；连续且可安全表达的输入可选走 CBLAS）、加法、精确 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
 - **模型**：2 层 decoder-only Transformer，pre-LN 结构，可学习位置编码，2 个注意力头，GELU 前馈网络，输出头不共享词嵌入权重。
 - **推理**：整段前向、KV Cache 增量解码、贪心生成。
 - **自动微分**：在每次前向时重建的计算图上做反向模式求导，重复 `backward` 可累积梯度，Adam 优化器带偏差修正。
 - **训练**：`TrainableGPT` 把全部权重暴露为自动微分叶子节点，`lm_loss` 在 token 序列上做下一 token 预测。
 - **序列化**：CTF1 权重格式与字符级词表。
 - **命令行**：模型信息、生成、训练、微基准。
-- **测试**：每次调用 53 个测试，包含算子、模型中间激活、训练损失和全部 30 个参数梯度的 PyTorch 参考对比，以及随机 shape/布局检查、分块路径的多块与边界形状检查和极值契约检查。CTest 会以默认派发、强制标量以及非法 `CT_DISABLE_AVX2` 值各运行一次同一套测试。
+- **测试**：每次调用 56 个测试，包含算子、模型中间激活、训练损失和全部 30 个参数梯度的 PyTorch 参考对比，以及随机 shape/布局检查、分块路径的多块与边界形状检查、BLAS 路径的资格/回退与数值对比和极值契约检查。CTest 会以默认派发、强制标量以及非法 `CT_DISABLE_AVX2` 值各运行一次同一套测试；BLAS 构建也必须通过这三组测试。
 
 默认规模是刻意压小的：词表 64，上下文 32，2 层，2 头，嵌入维度 32，每头 16 维。全模型共 30,656 个参数。
 
@@ -64,6 +64,8 @@ cmake --build build
 `CT_ENABLE_OPENMP` 默认关闭。配置时加 `-DCT_ENABLE_OPENMP=ON` 可并行化互不重叠的矩阵乘输出分块；模型其余路径仍为单线程。
 
 `CT_ENABLE_AVX2` 默认开启。它构建独立的 AVX2/FMA 编译单元，并在运行时选择；二进制其余部分保持 baseline ISA，因此默认构建在没有 AVX2 的机器上仍可运行，并回退到标量内核。`CT_ENABLE_AVX2=OFF` 会完全省略 AVX2 单元。若编译器或目标平台不接受 `-mavx2 -mfma`（或 `/arch:AVX2`），CMake 会打印状态信息并构建纯标量版本。设置 `CT_DISABLE_AVX2=1` 可在 AVX2 机器上强制标量内核，用于 A/B 验证；可接受的真值为 `1/true/yes/on`，假值为 `0/false/no/off`（不区分大小写），其他非空值会被忽略并给出警告。PowerShell 使用 `$env:CT_DISABLE_AVX2=1`。升级后既有 build 目录会保留缓存的选项值，请用 `-DCT_ENABLE_AVX2=ON` 重新配置，或使用新的 build 目录。
+
+`CT_ENABLE_BLAS` 默认关闭，因此默认构建不链接 BLAS。开启时 CMake 必须找到 `cblas.h` 与 OpenBLAS/CBLAS 库，找不到会在配置阶段明确报错。MSYS2 UCRT64 上可加 `-DCMAKE_PREFIX_PATH=C:/path/to/msys64/ucrt64`；对应软件包是 `mingw-w64-ucrt-x86_64-openblas`。零偏移、行主序连续且 stride 可安全表达的 2D/3D 输入走 `cblas_sgemm`；非连续、带偏移、转置或其他无法安全表达的输入继续走 AVX2/标量路径。启用后优先尝试 BLAS；`CT_DISABLE_AVX2` 只影响回退路径。OpenBLAS 使用 BSD-3-Clause 许可证，通过导入库链接，运行时可执行文件需要 `libopenblas.dll`。
 
 ### 查看模型信息
 
@@ -108,12 +110,14 @@ saved build/trained.ctf
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-基准输出 256×256×256 矩阵乘速率与 32 token 前向速率；加 `--env` 还会输出编译器、C++ 标准、OpenMP 状态、硬件线程数和当前选择的矩阵乘内核。在 AMD Ryzen 9 9955HX3D、GCC 16.1.0、Windows 11、`-O3`、OpenMP 关闭的条件下，用同一个默认二进制做 3 次进程级运行（每次 3 次预热后跑 50 次迭代），结果为：
+基准输出 256×256×256 矩阵乘速率与 32 token 前向速率；加 `--env` 还会输出编译器、C++ 标准、OpenMP 状态、硬件线程数、BLAS 支持状态和回退矩阵乘内核。在 AMD Ryzen 9 9955HX3D、GCC 16.1.0、Windows 11、`-O3`、OpenMP 关闭的条件下，两个干净构建各做 3 次进程级运行（每次 3 次预热后跑 50 次迭代）：
 
-- 运行时派发的 AVX2 内核：各次运行中位数 0.701–0.757 ms，44.34–47.89 GFLOP/s；三次中位数的中位数 0.754 ms，44.49 GFLOP/s；
-- `CT_DISABLE_AVX2=1` 标量内核：各次运行中位数 1.124–1.147 ms，29.26–29.84 GFLOP/s；三次中位数的中位数 1.130 ms，29.70 GFLOP/s。
+| 构建 | 各次运行中位数 | GFLOP/s | 中位数的中位数 |
+|------|----------------|---------|----------------|
+| 默认，BLAS 关闭（运行时 AVX2） | 0.893 / 0.822 / 0.793 ms | 37.55 / 40.83 / 42.31 | 0.822 ms / 40.83 |
+| `CT_ENABLE_BLAS=ON`，OpenBLAS 0.3.33 | 0.240 / 0.330 / 0.293 ms | 139.75 / 101.71 / 114.52 | 0.293 ms / 114.52 |
 
-六次运行的 checksum 都是 3258.091。32 token 前向在两条路径上都落在 7.6 万–8.8 万 tokens/s，仅作为上下文报告，不据此声称加速。这仍是单一尺寸的冒烟测试，不是调优后的 kernel；原始运行、机器信息与方法见 `docs/numerics.md`。
+六次运行的 checksum 都是 3258.091。32 token 前向在两个构建上都落在 6.6 万–7.5 万 tokens/s，仅作为上下文报告，不据此声称加速。这仍是单一尺寸的冒烟测试，不是调优后的 kernel；原始运行、机器信息与方法见 `docs/numerics.md`。
 
 ## 数值验证
 
@@ -147,7 +151,7 @@ docs/              架构、数值验证、文件格式、阅读路径
 
 ## 已知限制
 
-- 仅 CPU；矩阵乘做缓存分块，并提供运行时派发的 AVX2/FMA 内核（标量回退）。`CT_DISABLE_AVX2=1` 强制标量；`CT_ENABLE_AVX2=OFF` 省略 AVX2 代码。没有 AVX-512、BLAS 或 CUDA 路径。
+- 仅 CPU；矩阵乘做缓存分块，提供运行时派发的 AVX2/FMA 内核（标量回退），并可选使用 OpenBLAS/CBLAS 处理可安全表达的连续 2D/3D 输入。`CT_DISABLE_AVX2=1` 强制标量回退；`CT_ENABLE_AVX2=OFF` 省略 AVX2 代码；`CT_ENABLE_BLAS=OFF` 为默认值并移除 BLAS 依赖。没有 AVX-512 或 CUDA 路径；非连续、带偏移和转置输入始终走回退路径。
 - 训练是命令行里的单序列循环，没有数据加载器、学习率调度、梯度裁剪、验证集或断点续训。项目不声称自己是训练框架。
 - 只有字符级 Tokenizer，没有接入 BPE 或 SentencePiece。
 - 只有一种结构。LayerNorm 位置、位置编码和激活函数固定，文档见 `docs/architecture.md`。
@@ -160,4 +164,4 @@ docs/              架构、数值验证、文件格式、阅读路径
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。
+MIT，见 [LICENSE](LICENSE)。可选依赖 OpenBLAS 使用其自身的 BSD-3-Clause 许可证；仅在接受该许可证时启用。

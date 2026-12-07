@@ -159,7 +159,8 @@ int main(int argc, char** argv) {
                   << ", openmp off"
 #endif
                   << ", hardware_threads " << std::thread::hardware_concurrency() << "\n"
-                  << "matmul: kernel " << ct::matmul_kernel_name() << ", avx2_supported "
+                  << "matmul: blas_supported " << (ct::matmul_blas_supported() ? "yes" : "no")
+                  << ", fallback kernel " << ct::matmul_kernel_name() << ", avx2_supported "
                   << (ct::matmul_avx2_supported() ? "yes" : "no") << "\n";
       }
       const int64_t size = 256;

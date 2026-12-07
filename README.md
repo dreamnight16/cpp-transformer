@@ -23,7 +23,7 @@ The project exists to make the mechanics of a GPT-style model explicit: strided 
 | Character tokenizer | Implemented |
 | Autograd | Implemented; full-model gradients compared against PyTorch |
 | Training loop | Implemented for one sequence; no scheduler, data loader, or validation split |
-| SIMD, BLAS, CUDA | Runtime-dispatched AVX2/FMA row kernel (scalar fallback); BLAS and CUDA not implemented |
+| SIMD, BLAS, CUDA | Runtime-dispatched AVX2/FMA row kernel (scalar fallback); optional CBLAS backend for eligible 2D/3D matmuls; CUDA not implemented |
 | Quantization | Not implemented |
 
 The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with those weights produces arbitrary text; it demonstrates the pipeline, not language quality. The training demo below overfits a 32-token corpus and can be regenerated locally.
@@ -31,14 +31,14 @@ The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with
 ## What is implemented
 
 - **Tensor** with shape, strides, storage offset, shared ownership, and views from `reshape`, `transpose`, and `slice`. Right-aligned broadcasting is available through `broadcast_to` and binary `add`; broadcast results are contiguous copies, not zero-stride views.
-- **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed, cache-blocked over output columns and K, optional OpenMP over independent output tiles, runtime-dispatched AVX2/FMA row kernel with scalar fallback), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
+- **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed, cache-blocked over output columns and K, optional OpenMP over independent output tiles, runtime-dispatched AVX2/FMA row kernel with scalar fallback; optional CBLAS for eligible contiguous operands), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
 - **Model**: 2-layer decoder-only Transformer, pre-layer-norm blocks, learned position embeddings, 2 attention heads, GELU feed-forward network, untied output head.
 - **Inference**: full-sequence forward, KV-cache decoding, greedy generation.
 - **Autograd**: reverse-mode differentiation over a dynamically rebuilt graph, gradient accumulation through repeated `backward` calls, and an Adam optimizer with bias correction.
 - **Training**: `TrainableGPT` exposes every weight as an autograd leaf; `lm_loss` trains next-token prediction on a token sequence.
 - **Serialization**: CTF1 weight files and a small character-level vocabulary.
 - **CLI**: model inspection, generation, training, and a micro benchmark.
-- **Tests**: 53 tests per invocation, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, all 30 parameter gradients, randomized shape/layout checks, blocked-path multi-block and boundary shapes, and extreme-value contracts. CTest runs the suite with default dispatch, forced scalar, and an invalid `CT_DISABLE_AVX2` value.
+- **Tests**: 56 tests per invocation, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, all 30 parameter gradients, randomized shape/layout checks, blocked-path multi-block and boundary shapes, BLAS eligibility/fallback and numerical comparisons, and extreme-value contracts. CTest runs the suite with default dispatch, forced scalar, and an invalid `CT_DISABLE_AVX2` value; the BLAS build must also pass all three.
 
 The default geometry is deliberately small: vocabulary 64, context 32, 2 layers, 2 heads, 32 embedding dimensions, 16 dimensions per head. The whole model has 30,656 parameters.
 
@@ -64,6 +64,8 @@ cmake --build build
 `CT_ENABLE_OPENMP` is off by default. To parallelize independent matrix-multiplication output tiles, configure with `-DCT_ENABLE_OPENMP=ON`; the rest of the model path stays single-threaded.
 
 `CT_ENABLE_AVX2` is on by default. It builds a separate AVX2/FMA translation unit, selected at runtime; the rest of the binary keeps the baseline ISA, so the default build still runs when AVX2 is absent and falls back to the scalar kernel. `CT_ENABLE_AVX2=OFF` omits the AVX2 unit entirely. If the compiler or target cannot accept `-mavx2 -mfma` (or `/arch:AVX2`), CMake prints a status message and builds scalar-only. Set `CT_DISABLE_AVX2=1` to force the scalar kernel on an AVX2 machine for A/B validation; accepted true values are `1/true/yes/on`, false values are `0/false/no/off` (case-insensitive), and other non-empty values are ignored with a warning. In PowerShell use `$env:CT_DISABLE_AVX2=1`. Existing build directories keep the cached option value, so reconfigure with `-DCT_ENABLE_AVX2=ON` or use a fresh build directory after upgrading.
+
+`CT_ENABLE_BLAS` is off by default, so the default build does not link a BLAS. When enabled, CMake requires `cblas.h` and an OpenBLAS/CBLAS library and fails configuration with a clear message if either is missing. On MSYS2 UCRT64, pass `-DCMAKE_PREFIX_PATH=C:/path/to/msys64/ucrt64`; OpenBLAS 0.3.33 is available as `mingw-w64-ucrt-x86_64-openblas`. Eligible zero-offset, row-major contiguous 2D/3D operands use `cblas_sgemm`; non-contiguous, offset, transposed, or otherwise non-expressible operands keep the AVX2/scalar path. BLAS is tried first when enabled; `CT_DISABLE_AVX2` only affects the fallback. OpenBLAS is BSD-3-Clause, linked through its import library, and the built executable needs `libopenblas.dll` at runtime.
 
 ### Inspect the model
 
@@ -117,12 +119,14 @@ Generation from `build/trained.ctf` continues the corpus it memorized: `hello wo
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate; `--env` also prints the compiler, C++ standard, OpenMP state, hardware thread count, and the selected matmul kernel. On an AMD Ryzen 9 9955HX3D with GCC 16.1.0, Windows 11, `-O3`, and OpenMP off, three process runs of the same default binary (50 iterations after 3 warmups per run) measured:
+The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate; `--env` also prints the compiler, C++ standard, OpenMP state, hardware thread count, BLAS support, and the fallback matmul kernel. On an AMD Ryzen 9 9955HX3D with GCC 16.1.0, Windows 11, `-O3`, and OpenMP off, two clean builds were measured with three process runs per build (50 iterations after 3 warmups per run):
 
-- runtime-dispatched AVX2 kernel: per-run medians 0.701–0.757 ms, 44.34–47.89 GFLOP/s; median of the three medians 0.754 ms, 44.49 GFLOP/s;
-- `CT_DISABLE_AVX2=1` scalar kernel: per-run medians 1.124–1.147 ms, 29.26–29.84 GFLOP/s; median of the three medians 1.130 ms, 29.70 GFLOP/s.
+| Build | Per-process medians | GFLOP/s | Median of medians |
+|-------|---------------------|---------|-------------------|
+| Default, BLAS off (runtime AVX2) | 0.893 / 0.822 / 0.793 ms | 37.55 / 40.83 / 42.31 | 0.822 ms / 40.83 |
+| `CT_ENABLE_BLAS=ON`, OpenBLAS 0.3.33 | 0.240 / 0.330 / 0.293 ms | 139.75 / 101.71 / 114.52 | 0.293 ms / 114.52 |
 
-All six runs produced checksum 3258.091. The 32-token forward stayed in a 76k–88k tokens/s range on both paths; it is reported as context, not as a speedup claim. This is still a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
+All six runs produced checksum 3258.091. The 32-token forward stayed in a 66k–75k tokens/s range across both builds; it is reported as context, not as a speedup claim. This is still a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
 
 ## Numerical verification
 
@@ -156,7 +160,7 @@ docs/              architecture, numeric checks, file format, reading path
 
 ## Known limitations
 
-- CPU only; loop-based kernels with cache-blocked matmul and a runtime-dispatched AVX2/FMA kernel (scalar fallback). `CT_DISABLE_AVX2=1` forces scalar; `CT_ENABLE_AVX2=OFF` omits the AVX2 code. There is no AVX-512, BLAS, or CUDA path.
+- CPU only; cache-blocked matmul with a runtime-dispatched AVX2/FMA kernel (scalar fallback), plus optional OpenBLAS/CBLAS for eligible contiguous 2D/3D operands. `CT_DISABLE_AVX2=1` forces scalar fallback; `CT_ENABLE_AVX2=OFF` omits the AVX2 code; `CT_ENABLE_BLAS=OFF` is the default and removes the BLAS dependency. There is no AVX-512 or CUDA path. Non-contiguous, offset, and transposed operands always use the fallback path.
 - Training is a single-sequence loop in the CLI. There is no data loader, learning-rate schedule, gradient clipping, validation split, or checkpoint resume; the project does not claim to be a training framework.
 - Character-level tokenizer only; there is no BPE or SentencePiece integration.
 - One architecture variant. Layer norm placement, position encoding, and activation are fixed and documented in `docs/architecture.md`.
@@ -169,4 +173,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports should include the command, 
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The optional OpenBLAS dependency is distributed under its own BSD-3-Clause license; enable it only if that license is acceptable.

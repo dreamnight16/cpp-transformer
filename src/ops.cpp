@@ -13,6 +13,10 @@
 
 #include "matmul_blocked.h"
 
+#if defined(CT_HAVE_BLAS)
+#include <cblas.h>
+#endif
+
 #if defined(CT_HAVE_AVX2)
 #include "matmul_dispatch.h"
 #if defined(_MSC_VER)
@@ -83,6 +87,66 @@ bool cpu_supports_avx2_fma() {
 }
 #endif
 
+#if defined(CT_HAVE_BLAS)
+bool fits_blas_dim(int64_t dim) {
+  return dim > 0 && dim <= static_cast<int64_t>(std::numeric_limits<blasint>::max());
+}
+
+// cblas_sgemm accepts row-major matrices with a single leading dimension. The
+// checks below reject transposed, offset, and otherwise strided operands; those
+// keep the AVX2/scalar blocked path. Avoid relying on is_contiguous() alone:
+// singleton dimensions can be "contiguous" with a non-row-major batch stride.
+bool blas_layout_2d(const Tensor& a, const Tensor& b) {
+  if (a.rank() != 2 || b.rank() != 2) return false;
+  if (a.offset() != 0 || b.offset() != 0) return false;
+  const int64_t m = a.dim(0);
+  const int64_t k = a.dim(1);
+  const int64_t n = b.dim(1);
+  if (b.dim(0) != k) return false;
+  if (!fits_blas_dim(m) || !fits_blas_dim(n) || !fits_blas_dim(k)) return false;
+  return a.strides()[0] == k && a.strides()[1] == 1 &&
+         b.strides()[0] == n && b.strides()[1] == 1;
+}
+
+bool blas_layout_3d(const Tensor& a, const Tensor& b) {
+  if (a.rank() != 3 || b.rank() != 3) return false;
+  if (a.offset() != 0 || b.offset() != 0) return false;
+  const int64_t batch = a.dim(0);
+  const int64_t m = a.dim(1);
+  const int64_t k = a.dim(2);
+  const int64_t n = b.dim(2);
+  if (batch <= 0 || b.dim(0) != batch || b.dim(1) != k) return false;
+  if (!fits_blas_dim(m) || !fits_blas_dim(n) || !fits_blas_dim(k)) return false;
+  return a.strides()[0] == m * k && a.strides()[1] == k && a.strides()[2] == 1 &&
+         b.strides()[0] == k * n && b.strides()[1] == n && b.strides()[2] == 1;
+}
+
+void run_blas_2d(const Tensor& a, const Tensor& b, Tensor& out) {
+  const int64_t m = a.dim(0);
+  const int64_t k = a.dim(1);
+  const int64_t n = b.dim(1);
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+              static_cast<blasint>(m), static_cast<blasint>(n), static_cast<blasint>(k),
+              1.0f, a.data(), static_cast<blasint>(k),
+              b.data(), static_cast<blasint>(n), 0.0f,
+              out.data(), static_cast<blasint>(n));
+}
+
+void run_blas_3d(const Tensor& a, const Tensor& b, Tensor& out) {
+  const int64_t batch = a.dim(0);
+  const int64_t m = a.dim(1);
+  const int64_t k = a.dim(2);
+  const int64_t n = b.dim(2);
+  for (int64_t bi = 0; bi < batch; ++bi) {
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                static_cast<blasint>(m), static_cast<blasint>(n), static_cast<blasint>(k),
+                1.0f, a.data() + bi * m * k, static_cast<blasint>(k),
+                b.data() + bi * k * n, static_cast<blasint>(n), 0.0f,
+                out.data() + bi * m * n, static_cast<blasint>(n));
+  }
+}
+#endif
+
 bool env_disables_avx2() {
   const char* raw = std::getenv("CT_DISABLE_AVX2");
   if (raw == nullptr) return false;
@@ -133,6 +197,12 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     if (k != k2) throw std::invalid_argument("matmul: inner dimensions do not match");
     Tensor out = Tensor::zeros({m, n});
     if (m == 0 || n == 0) return out;
+#if defined(CT_HAVE_BLAS)
+    if (blas_layout_2d(a, b)) {
+      run_blas_2d(a, b, out);
+      return out;
+    }
+#endif
     const int64_t a0 = a.strides()[0];
     const int64_t a1 = a.strides()[1];
     const int64_t b0 = b.strides()[0];
@@ -150,6 +220,12 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     const int64_t n = b.dim(2);
     Tensor out = Tensor::zeros({batch, m, n});
     if (batch == 0 || m == 0 || n == 0) return out;
+#if defined(CT_HAVE_BLAS)
+    if (blas_layout_3d(a, b)) {
+      run_blas_3d(a, b, out);
+      return out;
+    }
+#endif
     const int64_t a0 = a.strides()[0], a1 = a.strides()[1], a2 = a.strides()[2];
     const int64_t b0 = b.strides()[0], b1 = b.strides()[1], b2 = b.strides()[2];
     run_matmul(a.data(), a0, a1, a2, b.data(), b0, b1, b2, out.data(), batch, m, n, k);
@@ -350,6 +426,24 @@ float cross_entropy(const Tensor& logits, const std::vector<int64_t>& targets) {
     total += static_cast<double>(log_sum_exp - p[r * stride0 + target * stride1]);
   }
   return static_cast<float>(total / static_cast<double>(rows));
+}
+
+bool matmul_blas_supported() {
+#if defined(CT_HAVE_BLAS)
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool matmul_blas_eligible(const Tensor& a, const Tensor& b) {
+#if defined(CT_HAVE_BLAS)
+  return blas_layout_2d(a, b) || blas_layout_3d(a, b);
+#else
+  (void)a;
+  (void)b;
+  return false;
+#endif
 }
 
 bool matmul_avx2_supported() {

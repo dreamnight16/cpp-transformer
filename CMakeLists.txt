@@ -6,6 +6,7 @@ option(CT_BUILD_TOOLS "Build the CLI and benchmark tools" ON)
 option(CT_ENABLE_NATIVE "Compile with -march=native where supported" OFF)
 option(CT_ENABLE_OPENMP "Parallelize independent matmul output tiles with OpenMP" OFF)
 option(CT_ENABLE_AVX2 "Build the runtime-dispatched AVX2/FMA matmul kernel" ON)
+option(CT_ENABLE_BLAS "Use CBLAS for eligible contiguous matmuls" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -34,6 +35,18 @@ if(CT_ENABLE_AVX2)
   endif()
 endif()
 
+set(CT_BLAS_ACTIVE OFF)
+if(CT_ENABLE_BLAS)
+  find_path(CT_CBLAS_INCLUDE_DIR NAMES cblas.h PATH_SUFFIXES openblas)
+  find_library(CT_CBLAS_LIBRARY NAMES openblas cblas)
+  if(NOT CT_CBLAS_INCLUDE_DIR OR NOT EXISTS "${CT_CBLAS_INCLUDE_DIR}/cblas.h"
+     OR NOT CT_CBLAS_LIBRARY OR NOT EXISTS "${CT_CBLAS_LIBRARY}")
+    message(FATAL_ERROR
+      "CT_ENABLE_BLAS=ON but CBLAS was not found. Pass -DCT_CBLAS_INCLUDE_DIR=<dir containing cblas.h> and -DCT_CBLAS_LIBRARY=<cblas library>, or add the MSYS2 UCRT64 prefix to CMAKE_PREFIX_PATH.")
+  endif()
+  set(CT_BLAS_ACTIVE ON)
+endif()
+
 set(CT_SOURCES
   src/tensor.cpp
   src/ops.cpp
@@ -49,6 +62,12 @@ endif()
 add_library(ct ${CT_SOURCES})
 target_include_directories(ct PUBLIC include)
 target_compile_features(ct PUBLIC cxx_std_20)
+
+if(CT_BLAS_ACTIVE)
+  target_include_directories(ct PRIVATE ${CT_CBLAS_INCLUDE_DIR})
+  target_link_libraries(ct PRIVATE ${CT_CBLAS_LIBRARY})
+  target_compile_definitions(ct PRIVATE CT_HAVE_BLAS=1)
+endif()
 
 if(CT_ENABLE_OPENMP)
   find_package(OpenMP REQUIRED)

@@ -112,11 +112,11 @@ inputs.
 
 ## Test coverage
 
-The 53 tests cover:
+The 56 tests cover:
 
 - tensor construction, views, storage lifetime, offsets, and invalid shapes;
 - `broadcast_to` on singleton and non-contiguous dimensions, and broadcast `add` against hand-computed values;
-- matmul on contiguous, non-contiguous, and batched inputs, including the cache-blocked path with multi-block and boundary shapes; the runtime kernel selection matches the CPU and `CT_DISABLE_AVX2` state;
+- matmul on contiguous, non-contiguous, and batched inputs, including the cache-blocked path with multi-block and boundary shapes; the runtime kernel selection matches the CPU and `CT_DISABLE_AVX2` state; CBLAS eligibility requires zero-offset exact row-major 2D/3D and rejects transposed, offset, and other strided inputs;
 - randomized shapes and layouts for matmul (2D and 3D), broadcast and broadcast add, softmax over axis 0, a middle axis, and the last axis, and LayerNorm, all compared with the independent test-local reference described above;
 - softmax stability and fixture parity;
 - LayerNorm against the manual formula and a fixture;
@@ -180,7 +180,7 @@ $env:CT_DISABLE_AVX2 = '1'
 The three CTest entries are `ct_tests` (default dispatch),
 `ct_tests_scalar` (`CT_DISABLE_AVX2=1`), and
 `ct_tests_invalid_avx2_env` (`CT_DISABLE_AVX2=maybe`). Each prints
-`53 tests, 0 failed`; the invalid-value run additionally prints the warning
+`56 tests, 0 failed`; the invalid-value run additionally prints the warning
 above. The suite compares the scalar and AVX2 paths against the same
 double-precision reference and exercises non-contiguous, offset, and 3D
 matmul.
@@ -199,7 +199,105 @@ AVX2 and 1.130 ms / 29.70 GFLOP/s for scalar. The 32-token forward ranged from
 75,811 to 87,816 tokens/s across both paths; it is reported as context, not as
 a speedup claim. All six runs printed checksum `3258.091`. This is one
 256×256×256 size on one machine and is a smoke test, not a tuned kernel or a
-general performance claim. There is no AVX-512, BLAS, or CUDA path.
+general performance claim. That benchmark did not link BLAS; the optional backend is documented below. There is no AVX-512 or CUDA path.
+
+## Optional CBLAS backend (2026-12-07)
+
+Task-51 found no CPU BLAS development package on the three MSYS2 prefixes. Task-56
+installed the UCRT64 package instead of treating that as permanent:
+
+```powershell
+$env:MSYSTEM = 'UCRT64'
+& 'C:\A1softwave\msys2\usr\bin\pacman.exe' -Ss '^mingw-w64-ucrt-x86_64-openblas$'
+& 'C:\A1softwave\msys2\usr\bin\pacman.exe' -S --needed --noconfirm mingw-w64-ucrt-x86_64-openblas
+```
+
+Both commands exited 0. The first printed
+`ucrt64/mingw-w64-ucrt-x86_64-openblas 0.3.33-3`; the second installed
+`mingw-w64-ucrt-x86_64-openblas-0.3.33-3` and
+`mingw-w64-ucrt-x86_64-gcc-libgfortran-16.1.0-5`. On this machine the
+`ucrt64/bin/pacman.exe` path named in some notes does not exist; pacman is at
+`C:/A1softwave/msys2/usr/bin/pacman.exe`, while package files live under
+`C:/A1softwave/msys2/ucrt64`.
+
+Installed files used by the build:
+
+| Item | Path |
+|------|------|
+| CBLAS header | `C:/A1softwave/msys2/ucrt64/include/openblas/cblas.h` |
+| Import library | `C:/A1softwave/msys2/ucrt64/lib/libopenblas.dll.a` |
+| Static library | `C:/A1softwave/msys2/ucrt64/lib/libopenblas.a` |
+| Runtime DLL | `C:/A1softwave/msys2/ucrt64/bin/libopenblas.dll` |
+| pkg-config metadata | `C:/A1softwave/msys2/ucrt64/lib/pkgconfig/openblas.pc` |
+
+OpenBLAS 0.3.33 is BSD-3-Clause. It is linked through the import library; CMake
+does not copy the DLL, so the executable needs `libopenblas.dll` on `PATH` (or
+next to the executable) at runtime.
+
+`CT_ENABLE_BLAS` defaults to `OFF`. When enabled, CMake calls `find_path` for
+`cblas.h` (with the `openblas` subdirectory in the search path) and
+`find_library` for `openblas` or `cblas`. It also verifies that the selected
+files exist. A missing header or library stops configuration with exit 1 and a
+message naming `CT_CBLAS_INCLUDE_DIR` and `CT_CBLAS_LIBRARY`.
+
+The two clean builds used for this task:
+
+```powershell
+cmake -S . -B out/t56-default -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build out/t56-default --parallel
+ctest --test-dir out/t56-default --output-on-failure
+
+cmake -S . -B out/t56-blas -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  -DCT_ENABLE_BLAS=ON -DCMAKE_PREFIX_PATH=C:/A1softwave/msys2/ucrt64
+cmake --build out/t56-blas --parallel
+$env:PATH = 'C:\A1softwave\msys2\ucrt64\bin;' + $env:PATH
+ctest --test-dir out/t56-blas --output-on-failure
+```
+
+Both builds exited 0; each CTest run reported 3/3 passed, and each direct
+`ct_tests.exe` run reported `56 tests, 0 failed`. The independent combination
+`-DCT_ENABLE_BLAS=ON -DCT_ENABLE_AVX2=OFF` also configured and built (exit 0);
+its single CTest entry passed 1/1, so the BLAS branch does not require the AVX2
+translation unit. The BLAS test process printed
+the eligibility and numerical cases, including:
+
+```
+[INFO] BLAS 2D case=0 shape=[14,2]x[2,2] max_abs=1.19209e-07 max_rel=8.86182e-08
+[INFO] BLAS 2D case=1 shape=[1,17]x[17,15] max_abs=9.53674e-07 max_rel=7.44878e-07
+[INFO] BLAS 3D case=0 shape=[4,2,7] max_abs=2.38419e-07 max_rel=7.60622e-07
+```
+
+Across all printed 2D/3D cases, the largest absolute error against the
+independent double-precision reference was `9.53674e-07`, and the largest
+relative error was `5.03273e-06`. The comparison tolerance is
+`atol 1e-4`, `rtol 1e-4`. A separate test multiplies two `FLT_MAX` diagonals by
+two and asserts that the resulting non-finite values are visible rather than
+silently clamped.
+
+Eligibility is deliberately narrow: `matmul_blas_eligible(a, b)` is true only
+for 2D or 3D tensors with zero storage offset and exact row-major strides
+`{k,1}` or `{m*k,k,1}`, with dimensions representable as `blasint`. The 3D case
+calls `cblas_sgemm` once per batch slice; it does not use a batched BLAS API.
+Transposed, non-contiguous, offset, and other non-row-major inputs return false
+and use the existing AVX2/scalar blocked path. When `CT_ENABLE_BLAS=ON`, BLAS is
+tried first; the AVX2/scalar dispatch is only the fallback. `CT_DISABLE_AVX2`
+therefore affects only that fallback, and a successful BLAS call does not enter
+the AVX2 kernel.
+
+Benchmark, same machine (AMD Ryzen 9 9955HX3D), GCC 16.1.0, Release, OpenMP off,
+32 hardware threads, three warm-ups and 50 iterations per process, three
+processes per build:
+
+| Build | Per-process medians | GFLOP/s | Median of medians |
+|-------|---------------------|---------|-------------------|
+| Default, BLAS off (runtime AVX2) | 0.893 / 0.822 / 0.793 ms | 37.554 / 40.825 / 42.313 | 0.822 ms / 40.83 |
+| `CT_ENABLE_BLAS=ON`, OpenBLAS 0.3.33 | 0.240 / 0.330 / 0.293 ms | 139.752 / 101.711 / 114.520 | 0.293 ms / 114.52 |
+
+All six runs printed checksum `3258.091`. The 32-token forward stayed in a
+66,211–74,557 tokens/s range across both builds; it is context, not a speedup
+claim. This remains one 256×256×256 size on one machine. It is not a general
+performance claim, and the BLAS numbers are not mixed with any other machine or
+optimization level.
 
 ## Earlier benchmark history (before runtime dispatch)
 
