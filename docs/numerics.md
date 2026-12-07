@@ -232,3 +232,40 @@ the existing tolerances. The checksum for the default and AVX2 builds was
 `30920.941` in this run. An earlier `build-avx2` directory had been configured
 with OpenMP on; its numbers are excluded here because the options were not
 isolated.
+
+## BLAS availability probe (2026-12-07)
+
+The optional BLAS backend was not added because this machine has no installed
+CPU BLAS development package. The probe only inspected existing headers and
+link libraries. It did not install packages, and it did not treat a Python
+wheel's runtime DLL as a usable BLAS dependency.
+
+Environment: Windows 11 10.0.26300, MSYS2 UCRT64, GCC 16.1.0, CMake
+4.3.4. The repeatable check is `tools/Probe-Blas.ps1`; it exits 0 only when a
+CBLAS header and a linkable library are present.
+
+| Check | Command | Result |
+|-------|---------|--------|
+| Compiler | `g++.exe --version` | `g++.exe (Rev5, Built by MSYS2 project) 16.1.0` |
+| CMake | `cmake --version` | `cmake version 4.3.4` |
+| Headers and link libraries | `powershell -NoProfile -ExecutionPolicy Bypass -File tools/Probe-Blas.ps1` | `BLAS_DEV_FOUND=0`, exit 1 |
+| pkg-config | `pkg-config --list-all` filtered for `blas`, `lapack`, `openblas`, `cblas`, `mkl`, `blis` | 0 entries, exit 0 |
+| Installed MSYS2 packages | `pacman -Q` filtered for `openblas`, `blas`, `lapack`, `mkl`, `blis` | 0 packages, exit 0 |
+| MSYS2 repository | `pacman -Ss openblas` | `ucrt64/mingw-w64-ucrt-x86_64-openblas 0.3.33-3` is available but not installed |
+| CUDA | `nvcc.exe --version`, `cublas_v2.h`, `cublas.lib` | CUDA 13.0 present; `cl.exe` absent. cuBLAS is a GPU BLAS, not a CPU `cblas_sgemm` substitute, and the CUDA host build is blocked (D20). |
+| Python NumPy | `python -c "import numpy; print(numpy.__version__); numpy.show_config()"` | NumPy 2.4.4 with OpenBLAS 0.3.31.188.0, `USE64BITINT`; only a runtime DLL is installed, with no `cblas.h`, import library, or CMake package. |
+
+The concrete Python runtime file is
+`C:\Users\DreamNight\AppData\Local\Programs\Python\Python314\Lib\site-packages\numpy.libs\libscipy_openblas64_-63c857e738469261263c764a36be9436.dll`.
+It is a 64-bit-index OpenBLAS build. Linking it would require a hand-written
+ABI declaration and an import-library or loader shim, which would not be a
+supported BLAS development dependency and would make the result specific to
+this Python installation.
+
+Conclusion: the default build is unchanged, and no `CT_ENABLE_BLAS` option or
+`cblas_sgemm` path was added. An option that cannot find a real library on the
+probe machine would be an empty shell. To unblock, install a real CPU BLAS
+development package (for example the MSYS2 package above), provide its
+`cblas.h` and import library to CMake, and rerun the default and BLAS builds,
+the full test suite, and the benchmark. This is an environment blocker, not a
+claim that the repository cannot support BLAS.
