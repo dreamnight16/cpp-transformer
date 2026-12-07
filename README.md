@@ -124,9 +124,9 @@ The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token f
 | Build | Per-process medians | GFLOP/s | Median of medians |
 |-------|---------------------|---------|-------------------|
 | Default, BLAS off (runtime AVX2) | 0.893 / 0.822 / 0.793 ms | 37.55 / 40.83 / 42.31 | 0.822 ms / 40.83 |
-| `CT_ENABLE_BLAS=ON`, OpenBLAS 0.3.33 | 0.240 / 0.330 / 0.293 ms | 139.75 / 101.71 / 114.52 | 0.293 ms / 114.52 |
+| `CT_ENABLE_BLAS=ON`, OpenBLAS 0.3.33 (1 thread) | 0.190 / 0.195 / 0.157 ms | 176.88 / 172.07 / 213.45 | 0.190 ms / 176.88 |
 
-All six runs produced checksum 3258.091. The 32-token forward stayed in a 66k–75k tokens/s range across both builds; it is reported as context, not as a speedup claim. This is still a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
+All six runs produced checksum 3258.091. Each BLAS process was pinned with `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` to match the single-threaded default build; an earlier OpenBLAS default-thread exploratory run is excluded. The 32-token forward stayed in a 66k–78k tokens/s range across both builds; it is reported as context, not as a speedup claim. This is still a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
 
 ## Numerical verification
 

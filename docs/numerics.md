@@ -286,15 +286,19 @@ the AVX2 kernel.
 
 Benchmark, same machine (AMD Ryzen 9 9955HX3D), GCC 16.1.0, Release, OpenMP off,
 32 hardware threads, three warm-ups and 50 iterations per process, three
-processes per build:
+processes per build. The BLAS processes were pinned with
+`OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` to match the single-threaded
+default path. An earlier exploratory BLAS run with OpenBLAS default threading
+(0.240 / 0.330 / 0.293 ms; 139.752 / 101.711 / 114.520 GFLOP/s) is excluded
+from the table because it is not a same-thread comparison.
 
 | Build | Per-process medians | GFLOP/s | Median of medians |
 |-------|---------------------|---------|-------------------|
 | Default, BLAS off (runtime AVX2) | 0.893 / 0.822 / 0.793 ms | 37.554 / 40.825 / 42.313 | 0.822 ms / 40.83 |
-| `CT_ENABLE_BLAS=ON`, OpenBLAS 0.3.33 | 0.240 / 0.330 / 0.293 ms | 139.752 / 101.711 / 114.520 | 0.293 ms / 114.52 |
+| `CT_ENABLE_BLAS=ON`, OpenBLAS 0.3.33 (1 thread) | 0.190 / 0.195 / 0.157 ms | 176.882 / 172.074 / 213.451 | 0.190 ms / 176.88 |
 
 All six runs printed checksum `3258.091`. The 32-token forward stayed in a
-66,211–74,557 tokens/s range across both builds; it is context, not a speedup
+66,211–77,878 tokens/s range across both builds; it is context, not a speedup
 claim. This remains one 256×256×256 size on one machine. It is not a general
 performance claim, and the BLAS numbers are not mixed with any other machine or
 optimization level.
@@ -384,11 +388,12 @@ PyTorch-comparison cases, under the existing tolerances. The checksum for the de
 with OpenMP on; its numbers are excluded here because the options were not
 isolated.
 
-## BLAS availability probe (2026-12-07)
+## Earlier BLAS availability probe (2026-12-07, superseded)
 
-The optional BLAS backend was not added because this machine has no installed
-CPU BLAS development package. The probe only inspected existing headers and
-link libraries. It did not install packages, and it did not treat a Python
+Task-51 initially found no CPU BLAS development package on this machine; this
+section records that earlier state. Task-56 installed UCRT64 OpenBLAS 0.3.33-3
+and added the optional CBLAS backend described above, so the "not installed"
+results below are historical, not current. The probe did not treat a Python
 wheel's runtime DLL as a usable BLAS dependency.
 
 Environment: Windows 11 10.0.26300, MSYS2 UCRT64, GCC 16.1.0, CMake
@@ -413,10 +418,8 @@ ABI declaration and an import-library or loader shim, which would not be a
 supported BLAS development dependency and would make the result specific to
 this Python installation.
 
-Conclusion: the default build is unchanged, and no `CT_ENABLE_BLAS` option or
-`cblas_sgemm` path was added. An option that cannot find a real library on the
-probe machine would be an empty shell. To unblock, install a real CPU BLAS
-development package (for example the MSYS2 package above), provide its
-`cblas.h` and import library to CMake, and rerun the default and BLAS builds,
-the full test suite, and the benchmark. This is an environment blocker, not a
-claim that the repository cannot support BLAS.
+At the time of this probe, the default build was unchanged and no
+`CT_ENABLE_BLAS` option existed. Task-56 later installed the MSYS2 package,
+added the option, and reran the default and BLAS builds, both test suites, and
+the benchmark. The historical results above are retained to show why the
+option was initially absent, not as a current limitation.
