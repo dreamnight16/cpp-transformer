@@ -1,16 +1,23 @@
 #include "ct/ops.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#if (defined(__AVX2__) && defined(__FMA__)) || (defined(_M_AVX2) && defined(_MSC_VER))
-#include <immintrin.h>
-#define CT_MATMUL_AVX2 1
+#include "matmul_blocked.h"
+
+#if defined(CT_HAVE_AVX2)
+#include "matmul_dispatch.h"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 namespace ct {
@@ -48,69 +55,71 @@ std::vector<int64_t> broadcast_shape(const Tensor& a, const Tensor& b) {
   return shape;
 }
 
-// Output tiles are only 64 columns wide so a packed B tile and one row of
-// accumulators stay cache-resident. Packing B makes the inner j loop contiguous
-// even when B is transposed or otherwise strided; A is read through its strides
-// because the inner loop reuses each A scalar across a whole output tile.
-constexpr int64_t kMatmulNBlock = 64;
-constexpr int64_t kMatmulKBlock = 128;
-
-#if defined(CT_MATMUL_AVX2)
-// One row of the output tile is contiguous, so the eight-wide loop only has to
-// handle the column tail. a is broadcast once per k step; b is already packed.
-inline void matmul_row_avx2(float* out, const float* b_tile, float av, int64_t bn) {
-  const __m256 avv = _mm256_set1_ps(av);
-  int64_t jj = 0;
-  for (; jj + 8 <= bn; jj += 8) {
-    __m256 acc = _mm256_loadu_ps(out + jj);
-    acc = _mm256_fmadd_ps(avv, _mm256_loadu_ps(b_tile + jj), acc);
-    _mm256_storeu_ps(out + jj, acc);
-  }
-  for (; jj < bn; ++jj) out[jj] += av * b_tile[jj];
+#if defined(CT_HAVE_AVX2)
+// FMA is part of the AVX2 requirement because the row kernel uses fused
+// multiply-add. The OSXSAVE/XCR0 checks ensure the OS preserves YMM state.
+bool cpu_supports_avx2_fma() {
+#if defined(_MSC_VER)
+  int info[4];
+  __cpuid(info, 0);
+  if (info[0] < 7) return false;
+  __cpuid(info, 1);
+  const bool osxsave = (info[2] & (1 << 27)) != 0;
+  const bool avx = (info[2] & (1 << 28)) != 0;
+  const bool fma = (info[2] & (1 << 12)) != 0;
+  if (!osxsave || !avx || !fma) return false;
+  const unsigned long long xcr0 = _xgetbv(0);
+  if ((xcr0 & 0x6) != 0x6) return false;
+  __cpuidex(info, 7, 0);
+  return (info[1] & (1 << 5)) != 0;
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if defined(__GNUC__) && !defined(__clang__)
+  __builtin_cpu_init();
+#endif
+  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  return false;
+#endif
 }
 #endif
 
-void matmul_blocked(const float* pa, int64_t a_batch, int64_t a_row, int64_t a_col,
-                    const float* pb, int64_t b_batch, int64_t b_row, int64_t b_col,
-                    float* po, int64_t batch, int64_t m, int64_t n, int64_t k) {
-  if (batch == 0 || m == 0 || n == 0) return;
-  const int64_t n_blocks = (n + kMatmulNBlock - 1) / kMatmulNBlock;
-  const int64_t tasks = batch * n_blocks;
-#ifdef _OPENMP
-  // Each task owns one batch and one disjoint column range of the output, so no
-  // synchronization is needed and the summation order is unchanged.
-#pragma omp parallel for schedule(static) if (tasks > 1)
-#endif
-  for (int64_t task = 0; task < tasks; ++task) {
-    const int64_t bi = task / n_blocks;
-    const int64_t j0 = (task % n_blocks) * kMatmulNBlock;
-    const int64_t bn = std::min(kMatmulNBlock, n - j0);
-    const float* pa_batch = pa + bi * a_batch;
-    const float* pb_batch = pb + bi * b_batch;
-    float* po_batch = po + bi * m * n;
-    std::vector<float> packed(static_cast<size_t>(kMatmulKBlock * bn));
-    for (int64_t p0 = 0; p0 < k; p0 += kMatmulKBlock) {
-      const int64_t bk = std::min(kMatmulKBlock, k - p0);
-      for (int64_t pp = 0; pp < bk; ++pp) {
-        const float* b_values = pb_batch + (p0 + pp) * b_row + j0 * b_col;
-        float* dest = packed.data() + pp * bn;
-        for (int64_t jj = 0; jj < bn; ++jj) dest[jj] = b_values[jj * b_col];
-      }
-      for (int64_t i = 0; i < m; ++i) {
-        const float* a_values = pa_batch + i * a_row;
-        float* out_row = po_batch + i * n + j0;
-        for (int64_t pp = 0; pp < bk; ++pp) {
-          const float av = a_values[(p0 + pp) * a_col];
-          const float* b_tile = packed.data() + pp * bn;
-#if defined(CT_MATMUL_AVX2)
-          matmul_row_avx2(out_row, b_tile, av, bn);
-#else
-          for (int64_t jj = 0; jj < bn; ++jj) out_row[jj] += av * b_tile[jj];
-#endif
-        }
-      }
-    }
+bool env_disables_avx2() {
+  const char* raw = std::getenv("CT_DISABLE_AVX2");
+  if (raw == nullptr) return false;
+  std::string value;
+  for (const char* p = raw; *p != '\0'; ++p) {
+    const unsigned char ch = static_cast<unsigned char>(*p);
+    if (!std::isspace(ch)) value.push_back(static_cast<char>(std::tolower(ch)));
   }
+  if (value.empty()) return false;
+  if (value == "1" || value == "true" || value == "yes" || value == "on") return true;
+  if (value == "0" || value == "false" || value == "no" || value == "off") return false;
+  std::fprintf(stderr, "ct: ignoring invalid CT_DISABLE_AVX2=%s\n", raw);
+  return false;
+}
+
+enum class MatmulKernel { Scalar, Avx2 };
+
+MatmulKernel select_matmul_kernel() {
+  static const MatmulKernel selected = [] {
+    if (!env_disables_avx2() && matmul_avx2_supported()) return MatmulKernel::Avx2;
+    return MatmulKernel::Scalar;
+  }();
+  return selected;
+}
+
+void run_matmul(const float* pa, int64_t a_batch, int64_t a_row, int64_t a_col,
+                const float* pb, int64_t b_batch, int64_t b_row, int64_t b_col,
+                float* po, int64_t batch, int64_t m, int64_t n, int64_t k) {
+#if defined(CT_HAVE_AVX2)
+  if (select_matmul_kernel() == MatmulKernel::Avx2) {
+    detail::matmul_blocked_avx2(pa, a_batch, a_row, a_col, pb, b_batch, b_row, b_col,
+                                po, batch, m, n, k);
+    return;
+  }
+#endif
+  detail::matmul_blocked<false>(pa, a_batch, a_row, a_col, pb, b_batch, b_row, b_col,
+                                po, batch, m, n, k);
 }
 
 }  // namespace
@@ -128,7 +137,7 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     const int64_t a1 = a.strides()[1];
     const int64_t b0 = b.strides()[0];
     const int64_t b1 = b.strides()[1];
-    matmul_blocked(a.data(), 0, a0, a1, b.data(), 0, b0, b1, out.data(), 1, m, n, k);
+    run_matmul(a.data(), 0, a0, a1, b.data(), 0, b0, b1, out.data(), 1, m, n, k);
     return out;
   }
   if (a.rank() == 3 && b.rank() == 3) {
@@ -143,7 +152,7 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     if (batch == 0 || m == 0 || n == 0) return out;
     const int64_t a0 = a.strides()[0], a1 = a.strides()[1], a2 = a.strides()[2];
     const int64_t b0 = b.strides()[0], b1 = b.strides()[1], b2 = b.strides()[2];
-    matmul_blocked(a.data(), a0, a1, a2, b.data(), b0, b1, b2, out.data(), batch, m, n, k);
+    run_matmul(a.data(), a0, a1, a2, b.data(), b0, b1, b2, out.data(), batch, m, n, k);
     return out;
   }
   throw std::invalid_argument("matmul: expected two 2D tensors or two 3D tensors");
@@ -341,6 +350,19 @@ float cross_entropy(const Tensor& logits, const std::vector<int64_t>& targets) {
     total += static_cast<double>(log_sum_exp - p[r * stride0 + target * stride1]);
   }
   return static_cast<float>(total / static_cast<double>(rows));
+}
+
+bool matmul_avx2_supported() {
+#if defined(CT_HAVE_AVX2)
+  static const bool supported = cpu_supports_avx2_fma();
+  return supported;
+#else
+  return false;
+#endif
+}
+
+const char* matmul_kernel_name() {
+  return select_matmul_kernel() == MatmulKernel::Avx2 ? "avx2" : "scalar";
 }
 
 }  // namespace ct

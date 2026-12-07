@@ -23,7 +23,7 @@ C++20 でスクラッチから実装した decoder-only Transformer です。一
 | 文字単位 tokenizer | 実装済み |
 | 自動微分 | 実装済み。モデル全体の勾配を PyTorch と比較 |
 | 学習ループ | 単一系列の学習を実装。scheduler、data loader、validation split はなし |
-| SIMD、BLAS、CUDA | AVX2/FMA の行カーネルは任意（既定はオフ）。BLAS と CUDA は未実装 |
+| SIMD、BLAS、CUDA | 実行時ディスパッチの AVX2/FMA 行カーネル（スカラーへフォールバック）。BLAS と CUDA は未実装 |
 | 量子化 | 未実装 |
 
 リポジトリ内の `data/tiny.ctf` はランダム初期化です。この重みでの生成結果は任意の文字列であり、推論経路が動くことの確認であって、言語品質を示すものではありません。以下の学習デモは 32 token のコーパスに過適合し、ローカルで再現できます。
@@ -31,14 +31,14 @@ C++20 でスクラッチから実装した decoder-only Transformer です。一
 ## 実装済みの内容
 
 - **テンソル**：shape、stride、storage offset、共有所有権、および `reshape`、`transpose`、`slice` が返すビュー。`broadcast_to` と二項 `add` は右寄せのブロードキャストに対応する。結果は連続コピーで、stride 0 のビューではない。
-- **演算**：行列積（2D と同一 batch の 3D、非連続入力に対応。出力列と K 次元でキャッシュブロック化し、独立した出力タイルに限り OpenMP を任意で使用。AVX2/FMA の行カーネルも任意）、加算、厳密な GELU（erf 形式）、softmax、LayerNorm、Linear、平均 cross entropy。
+- **演算**：行列積（2D と同一 batch の 3D、非連続入力に対応。出力列と K 次元でキャッシュブロック化し、独立した出力タイルに限り OpenMP を任意で使用。実行時に選択する AVX2/FMA 行カーネルとスカラーへのフォールバック）、加算、厳密な GELU（erf 形式）、softmax、LayerNorm、Linear、平均 cross entropy。
 - **モデル**：2 層 decoder-only Transformer、pre-LN、学習可能な位置埋め込み、2 attention head、GELU feed-forward、出力 head は埋め込みと重みを共有しない。
 - **推論**：全系列 forward、KV cache による逐次 decoding、greedy 生成。
 - **自動微分**：forward のたびに再構築する計算グラフ上の逆方向微分。`backward` の繰り返しで勾配を累積でき、Adam はバイアス補正を行う。
 - **学習**：`TrainableGPT` は全重みを自動微分の葉ノードとして公開し、`lm_loss` が token 列の次 token 予測を学習する。
 - **シリアライズ**：CTF1 重み形式と文字単位語彙。
 - **CLI**：モデル情報、生成、学習、簡易ベンチマーク。
-- **テスト**：52 件。演算、モデル中間活性、学習損失、全 30 パラメータの勾配の PyTorch 比較に加え、ランダムな shape・レイアウトの検査、ブロック経路の複数ブロックと境界形状の検査、極値の契約検査を含む。
+- **テスト**：1 回の実行で 53 件。演算、モデル中間活性、学習損失、全 30 パラメータの勾配の PyTorch 比較に加え、ランダムな shape・レイアウトの検査、ブロック経路の複数ブロックと境界形状の検査、極値の契約検査を含む。CTest は既定のディスパッチ、強制スカラー、不正な `CT_DISABLE_AVX2` 値の 3 通りで同じスイートを実行する。
 
 既定の構成は意図的に小さくしています。語彙 64、コンテキスト 32、2 層、2 head、埋め込み次元 32、head あたり 16 次元、パラメータ数 30,656 です。
 
@@ -63,7 +63,7 @@ cmake --build build
 
 `CT_ENABLE_OPENMP` は既定でオフです。`-DCT_ENABLE_OPENMP=ON` を付けると、互いに重ならない行列積の出力タイルを並列化します。モデルのその他の経路は単一スレッドのままです。
 
-`CT_ENABLE_AVX2` も既定でオフです。有効にすると行列積の行カーネルを AVX2/FMA intrinsics でコンパイルします。生成されたバイナリは AVX2 対応 CPU を要求し、列の端はスカラー処理のままです。同じテストを両方のビルドで実行します。
+`CT_ENABLE_AVX2` は既定でオンです。AVX2/FMA 用の独立した翻訳単位をビルドし、実行時に選択します。バイナリの残りは baseline ISA のままなので、AVX2 がないマシンでも既定ビルドは動作し、スカラーカーネルへフォールバックします。`CT_ENABLE_AVX2=OFF` は AVX2 ユニットを完全に省略します。コンパイラまたはターゲットが `-mavx2 -mfma`（または `/arch:AVX2`）を受け付けない場合、CMake は状態メッセージを出してスカラーのみをビルドします。AVX2 マシンで A/B 検証するときは `CT_DISABLE_AVX2=1` でスカラーカーネルを強制できます。真値は `1/true/yes/on`、偽値は `0/false/no/off`（大文字小文字を区別しない）で、それ以外の空でない値は警告付きで無視されます。PowerShell では `$env:CT_DISABLE_AVX2=1` を使います。既存の build ディレクトリはキャッシュされたオプション値を保持するため、アップグレード後は `-DCT_ENABLE_AVX2=ON` で再設定するか、新しい build ディレクトリを使用してください。
 
 ### モデル情報
 
@@ -108,7 +108,12 @@ saved build/trained.ctf
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-256×256×256 の行列積と、32 token の forward 速度を出力します。`--env` を付けるとコンパイラ、C++ 標準、OpenMP の状態、ハードウェアスレッド数も表示します。AMD Ryzen 9 9955HX3D、GCC 16.1.0、`-O3` では、キャッシュブロック化前が 11.4–12.2 ms（2.8–2.9 GFLOP/s）でした。ブロック化後の既定ビルドは 14 回の独立実行で 1.05–1.45 ms（23.2–31.9 GFLOP/s）で、ばらつきは共有マシンでの実行間変動です。`CT_ENABLE_OPENMP=ON` では 0.72–0.76 ms（44.2–46.4 GFLOP/s）でした。その後、各ビルド 3 プロセス・500 反復で再測定し、既定 1.11–1.27 ms（26.4–30.3 GFLOP/s）、`CT_ENABLE_AVX2=ON` 0.84–0.87 ms（38.7–40.1）、`CT_ENABLE_OPENMP=ON` 0.66–0.75 ms（44.9–50.8）、両方 0.56–0.60 ms（55.6–59.5）でした。32 token の forward は 6.3 万–8.3 万 tokens/s の範囲に収まり、変化したのは行列積です。これは単一サイズのスモークテストであり、調整済み kernel ではありません。生の実行結果、マシン情報、方法は `docs/numerics.md` にあります。
+256×256×256 の行列積と、32 token の forward 速度を出力します。`--env` を付けるとコンパイラ、C++ 標準、OpenMP の状態、ハードウェアスレッド数、選択中の行列積カーネルも表示します。AMD Ryzen 9 9955HX3D、GCC 16.1.0、Windows 11、`-O3`、OpenMP オフの条件で、同じ既定バイナリを 3 プロセス実行し（各実行は 3 回のウォームアップ後に 50 反復）、次の結果を得ました。
+
+- 実行時ディスパッチの AVX2 カーネル：各実行の中央値 0.701–0.757 ms、44.34–47.89 GFLOP/s。3 つの中央値の中央値は 0.754 ms、44.49 GFLOP/s。
+- `CT_DISABLE_AVX2=1` のスカラーカーネル：各実行の中央値 1.124–1.147 ms、29.26–29.84 GFLOP/s。3 つの中央値の中央値は 1.130 ms、29.70 GFLOP/s。
+
+6 回すべて checksum は 3258.091 でした。32 token の forward は両経路とも 7.6 万–8.8 万 tokens/s に収まり、これは文脈情報であり高速化の主張には使いません。単一サイズのスモークテストであり、調整済み kernel ではありません。生の実行結果、マシン情報、方法は `docs/numerics.md` にあります。
 
 ## 数値検証
 
@@ -142,7 +147,7 @@ docs/              アーキテクチャ、数値検証、ファイル形式、�
 
 ## 既知の制限
 
-- CPU のみ。行列積はキャッシュブロック化し、AVX2/FMA 行カーネルは任意（既定はオフ）。AVX2 ビルドは AVX2 と FMA に対応した CPU を要求する。BLAS と CUDA の経路はない。
+- CPU のみ。行列積はキャッシュブロック化し、実行時ディスパッチの AVX2/FMA カーネル（スカラーへフォールバック）を備える。`CT_DISABLE_AVX2=1` はスカラーを強制し、`CT_ENABLE_AVX2=OFF` は AVX2 コードを省略する。AVX-512、BLAS、CUDA の経路はない。
 - 学習は CLI 内の単一系列ループです。data loader、learning rate scheduler、gradient clipping、validation split、checkpoint resume はありません。学習フレームワークではありません。
 - tokenizer は文字単位のみで、BPE や SentencePiece は未対応。
 - アーキテクチャは 1 種類のみ。LayerNorm の位置、位置エンコーディング、活性化関数は固定で、`docs/architecture.md` に記載しています。

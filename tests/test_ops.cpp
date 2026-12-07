@@ -4,7 +4,9 @@
 #include "ct/tensor.h"
 #include "ct/tensor_file.h"
 
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 using ct::Tensor;
@@ -17,6 +19,17 @@ Tensor load_fixture(const char* name) {
   const auto it = file.tensors.find(name);
   if (it == file.tensors.end()) throw std::runtime_error(std::string("missing fixture: ") + name);
   return it->second;
+}
+
+bool environment_disables_avx2() {
+  const char* raw = std::getenv("CT_DISABLE_AVX2");
+  if (raw == nullptr) return false;
+  std::string value;
+  for (const char* p = raw; *p != '\0'; ++p) {
+    const unsigned char ch = static_cast<unsigned char>(*p);
+    if (!std::isspace(ch)) value.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return value == "1" || value == "true" || value == "yes" || value == "on";
 }
 
 }  // namespace
@@ -50,6 +63,11 @@ CT_TEST(matmul_batches_3d) {
   CHECK_NEAR(c.at({0, 1, 1}), 4.0f, 1e-6f);
   CHECK_NEAR(c.at({1, 0, 0}), 10.0f, 1e-6f);
   CHECK_NEAR(c.at({1, 1, 1}), 16.0f, 1e-6f);
+}
+
+CT_TEST(matmul_dispatch_matches_environment) {
+  const bool expect_avx2 = ct::matmul_avx2_supported() && !environment_disables_avx2();
+  CHECK(std::string(ct::matmul_kernel_name()) == (expect_avx2 ? "avx2" : "scalar"));
 }
 
 CT_TEST(matmul_rejects_mismatched_shapes) {

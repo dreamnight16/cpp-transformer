@@ -23,7 +23,7 @@
 | 字元級 Tokenizer | 已實作 |
 | 自動微分 | 已實作，全模型梯度與 PyTorch 比對 |
 | 訓練迴圈 | 已實作單序列訓練；無排程器、資料載入器或驗證集 |
-| SIMD、BLAS、CUDA | AVX2/FMA 行核心可選（預設關閉）；BLAS 與 CUDA 尚未實作 |
+| SIMD、BLAS、CUDA | 執行時派發的 AVX2/FMA 行核心（純量回退）；BLAS 與 CUDA 尚未實作 |
 | 量化 | 尚未實作 |
 
 倉庫中的 `data/tiny.ctf` 權重是隨機初始化。生成結果因此是任意文字，只說明推理流程可以運作，不代表語言品質。下方的訓練範例會在 32 token 語料上過擬合，可在地端重現。
@@ -31,14 +31,14 @@
 ## 已實作內容
 
 - **張量**：shape、stride、儲存位移、共享所有權，以及 `reshape`、`transpose`、`slice` 產生的視圖。`broadcast_to` 與二元 `add` 支援右對齊廣播；廣播結果是連續副本，不是零 stride 視圖。
-- **算子**：矩陣乘（2D 與同 batch 3D，支援非連續輸入，依輸出欄與 K 維分塊，可選對獨立輸出分塊啟用 OpenMP，可選 AVX2/FMA 行核心）、加法、精確 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
+- **算子**：矩陣乘（2D 與同 batch 3D，支援非連續輸入，依輸出欄與 K 維分塊，可選對獨立輸出分塊啟用 OpenMP，執行時派發 AVX2/FMA 行核心並以純量路徑回退）、加法、精確 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
 - **模型**：2 層 decoder-only Transformer，pre-LN 結構，可學習位置編碼，2 個注意力頭，GELU 前饋網路，輸出頭不共享詞嵌入權重。
 - **推理**：整段前向、KV Cache 增量解碼、貪心生成。
 - **自動微分**：在每次前向時重建的計算圖上做反向模式求導，重複 `backward` 可累積梯度，Adam 優化器含偏差修正。
 - **訓練**：`TrainableGPT` 將全部權重暴露為自動微分葉節點，`lm_loss` 在 token 序列上做下一 token 預測。
 - **序列化**：CTF1 權重格式與字元級詞表。
 - **命令列**：模型資訊、生成、訓練、微基準。
-- **測試**：52 個測試，包含算子、模型中間激活、訓練損失與全部 30 個參數梯度的 PyTorch 參考對比，以及隨機 shape/佈局檢查、分塊路徑的多塊與邊界形狀檢查和極值契約檢查。
+- **測試**：每次呼叫 53 個測試，包含算子、模型中間激活、訓練損失與全部 30 個參數梯度的 PyTorch 參考對比，以及隨機 shape/佈局檢查、分塊路徑的多塊與邊界形狀檢查和極值契約檢查。CTest 會以預設派發、強制純量，以及非法的 `CT_DISABLE_AVX2` 值各執行一次同一套測試。
 
 預設規模刻意壓小：詞表 64、上下文 32、2 層、2 頭、嵌入維度 32、每頭 16 維。全模型共 30,656 個參數。
 
@@ -63,7 +63,7 @@ cmake --build build
 
 `CT_ENABLE_OPENMP` 預設關閉。設定時加 `-DCT_ENABLE_OPENMP=ON` 可平行化互不重疊的矩陣乘輸出分塊；模型其餘路徑仍為單執行緒。
 
-`CT_ENABLE_AVX2` 也預設關閉。開啟後矩陣乘的行核心使用 AVX2/FMA intrinsics，產生的二進位要求 CPU 支援 AVX2；欄尾仍走純量迴圈，同一套測試會同時跑兩種建置。
+`CT_ENABLE_AVX2` 預設開啟。它建置獨立的 AVX2/FMA 編譯單元，並在執行時選擇；二進位其餘部分維持 baseline ISA，因此預設建置在沒有 AVX2 的機器上仍可執行，並回退到純量核心。`CT_ENABLE_AVX2=OFF` 會完全省略 AVX2 單元。若編譯器或目標平台不接受 `-mavx2 -mfma`（或 `/arch:AVX2`），CMake 會印出狀態訊息並建置純量版本。設定 `CT_DISABLE_AVX2=1` 可在 AVX2 機器上強制純量核心，用於 A/B 驗證；可接受的真值為 `1/true/yes/on`，假值為 `0/false/no/off`（不分大小寫），其他非空值會被忽略並警告。PowerShell 使用 `$env:CT_DISABLE_AVX2=1`。升級後既有 build 目錄會保留快取的選項值，請以 `-DCT_ENABLE_AVX2=ON` 重新設定，或使用新的 build 目錄。
 
 ### 查看模型資訊
 
@@ -108,7 +108,12 @@ saved build/trained.ctf
 ./build/ct_cli bench data/tiny.ctf 20
 ```
 
-基準輸出 256×256×256 矩陣乘速率與 32 token 前向速率；加 `--env` 還會輸出編譯器、C++ 標準、OpenMP 狀態與硬體執行緒數。在 AMD Ryzen 9 9955HX3D、GCC 16.1.0、`-O3` 下，分塊前為 11.4–12.2 ms（2.8–2.9 GFLOP/s）；分塊後預設建置 14 次獨立執行為 1.05–1.45 ms（23.2–31.9 GFLOP/s），波動來自共享機器的執行間差異。`CT_ENABLE_OPENMP=ON` 時為 0.72–0.76 ms（44.2–46.4 GFLOP/s）。之後以每組 3 個程序、500 次迭代複測：預設建置 1.11–1.27 ms（26.4–30.3 GFLOP/s），`CT_ENABLE_AVX2=ON` 為 0.84–0.87 ms（38.7–40.1），`CT_ENABLE_OPENMP=ON` 為 0.66–0.75 ms（44.9–50.8），兩者同時開啟為 0.56–0.60 ms（55.6–59.5）。32 token 前向在 6.3 萬–8.3 萬 tokens/s 區間，改變的是矩陣乘。這仍是單一尺寸的冒煙測試，不是調校後的 kernel；原始執行、機器資訊與方法見 `docs/numerics.md`。
+基準輸出 256×256×256 矩陣乘速率與 32 token 前向速率；加 `--env` 還會輸出編譯器、C++ 標準、OpenMP 狀態、硬體執行緒數與目前選擇的矩陣乘核心。在 AMD Ryzen 9 9955HX3D、GCC 16.1.0、Windows 11、`-O3`、OpenMP 關閉的條件下，用同一個預設二進位做 3 次程序級執行（每次 3 次預熱後跑 50 次迭代），結果為：
+
+- 執行時派發的 AVX2 核心：各次執行中位數 0.701–0.757 ms，44.34–47.89 GFLOP/s；三次中位數的中位數 0.754 ms，44.49 GFLOP/s；
+- `CT_DISABLE_AVX2=1` 純量核心：各次執行中位數 1.124–1.147 ms，29.26–29.84 GFLOP/s；三次中位數的中位數 1.130 ms，29.70 GFLOP/s。
+
+六次執行的 checksum 都是 3258.091。32 token 前向在兩條路徑上都落在 7.6 萬–8.8 萬 tokens/s，僅作為上下文報告，不據此聲稱加速。這仍是單一尺寸的冒煙測試，不是調校後的 kernel；原始執行、機器資訊與方法見 `docs/numerics.md`。
 
 ## 數值驗證
 
@@ -142,7 +147,7 @@ docs/              架構、數值驗證、檔案格式、閱讀路徑
 
 ## 已知限制
 
-- 僅 CPU；矩陣乘做快取分塊，可選 AVX2/FMA 行核心（預設關閉）。AVX2 建置要求 CPU 支援 AVX2 與 FMA；沒有 BLAS 或 CUDA 路徑。
+- 僅 CPU；矩陣乘做快取分塊，並提供執行時派發的 AVX2/FMA 核心（純量回退）。`CT_DISABLE_AVX2=1` 強制純量；`CT_ENABLE_AVX2=OFF` 省略 AVX2 程式碼。沒有 AVX-512、BLAS 或 CUDA 路徑。
 - 訓練是命令列裡的單序列迴圈，沒有資料載入器、學習率排程、梯度裁剪、驗證集或斷點續訓。專案不聲稱自己是訓練框架。
 - 只有字元級 Tokenizer，沒有 BPE 或 SentencePiece。
 - 只有一種結構。LayerNorm 位置、位置編碼與激活函數固定，文件見 `docs/architecture.md`。

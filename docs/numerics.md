@@ -112,11 +112,11 @@ inputs.
 
 ## Test coverage
 
-The 52 tests cover:
+The 53 tests cover:
 
 - tensor construction, views, storage lifetime, offsets, and invalid shapes;
 - `broadcast_to` on singleton and non-contiguous dimensions, and broadcast `add` against hand-computed values;
-- matmul on contiguous, non-contiguous, and batched inputs, including the cache-blocked path with multi-block and boundary shapes;
+- matmul on contiguous, non-contiguous, and batched inputs, including the cache-blocked path with multi-block and boundary shapes; the runtime kernel selection matches the CPU and `CT_DISABLE_AVX2` state;
 - randomized shapes and layouts for matmul (2D and 3D), broadcast and broadcast add, softmax over axis 0, a middle axis, and the last axis, and LayerNorm, all compared with the independent test-local reference described above;
 - softmax stability and fixture parity;
 - LayerNorm against the manual formula and a fixture;
@@ -150,9 +150,62 @@ standard CPython 3.14 interpreter. If MSYS2's `python.exe` comes first on
 & 'C:\Users\<user>\AppData\Local\Programs\Python\Python314\python.exe' tools/export_reference.py
 ```
 
-## Benchmark
+## Runtime AVX2 dispatch
 
-The benchmark is a smoke test, not a performance claim.
+The default `CT_ENABLE_AVX2=ON` build compiles the AVX2/FMA row kernel in
+`src/ops_avx2.cpp` as a separate translation unit. `matmul` checks CPU
+support once at runtime and selects that kernel, otherwise it keeps the scalar
+row kernel. The baseline translation unit and the rest of the binary are not
+compiled with AVX2 flags, so the default build still starts on a CPU without
+AVX2. `CT_ENABLE_AVX2=OFF`, or a compiler or target that rejects
+`-mavx2 -mfma`, omits the AVX2 unit entirely.
+
+`CT_DISABLE_AVX2=1` forces the scalar kernel on an AVX2 machine. Accepted
+false values are `0/false/no/off` and true values are `1/true/yes/on`, all
+case-insensitive; any other non-empty value is ignored with the warning
+`ct: ignoring invalid CT_DISABLE_AVX2=<value>`. This is an A/B validation
+switch, not a tuning knob.
+
+Commands on Windows, from the repository root:
+
+```powershell
+cmake -S . -B out/rt -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build out/rt --parallel
+ctest --test-dir out/rt --output-on-failure
+./out/rt/ct_cli.exe bench data/tiny.ctf 50 --env
+$env:CT_DISABLE_AVX2 = '1'
+./out/rt/ct_cli.exe bench data/tiny.ctf 50 --env
+```
+
+The three CTest entries are `ct_tests` (default dispatch),
+`ct_tests_scalar` (`CT_DISABLE_AVX2=1`), and
+`ct_tests_invalid_avx2_env` (`CT_DISABLE_AVX2=maybe`). Each prints
+`53 tests, 0 failed`; the invalid-value run additionally prints the warning
+above. The suite compares the scalar and AVX2 paths against the same
+double-precision reference and exercises non-contiguous, offset, and 3D
+matmul.
+
+Benchmark: one default binary, AMD Ryzen 9 9955HX3D, GCC 16.1.0, Release,
+OpenMP off, 32 hardware threads, three warm-ups and 50 iterations per process,
+three independent processes per path. Each cell is that process's median:
+
+| Kernel | Run 1 | Run 2 | Run 3 |
+|--------|-------|-------|-------|
+| Runtime AVX2 | 0.757 ms / 44.343 GFLOP/s | 0.754 ms / 44.490 GFLOP/s | 0.701 ms / 47.894 GFLOP/s |
+| Forced scalar | 1.147 ms / 29.257 GFLOP/s | 1.130 ms / 29.699 GFLOP/s | 1.124 ms / 29.842 GFLOP/s |
+
+The median of the three per-process medians is 0.754 ms / 44.49 GFLOP/s for
+AVX2 and 1.130 ms / 29.70 GFLOP/s for scalar. The 32-token forward ranged from
+75,811 to 87,816 tokens/s across both paths; it is reported as context, not as
+a speedup claim. All six runs printed checksum `3258.091`. This is one
+256×256×256 size on one machine and is a smoke test, not a tuned kernel or a
+general performance claim. There is no AVX-512, BLAS, or CUDA path.
+
+## Earlier benchmark history (before runtime dispatch)
+
+The benchmark is a smoke test, not a performance claim. The measurements below
+were taken before runtime dispatch was added and are retained as history; they
+are not the current build's behavior or instructions.
 
 Environment:
 
@@ -194,9 +247,9 @@ cmake -S . -B build-openmp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCT_ENABLE_OPENM
 ```
 
 Only disjoint output column tiles are parallel; each task writes its own
-columns. The blocked kernel is not a tuned kernel: the default build has no SIMD
-intrinsics, and no build has BLAS, a GPU path, or autotuning. 256×256×256 is the
-only measured size. The checksum line was identical across builds (`1413.892`),
+columns. The blocked kernel is not a tuned kernel: at that time the default
+build had no SIMD intrinsics, and no build had BLAS, a GPU path, or autotuning.
+256×256×256 was the only measured size. The checksum line was identical across builds (`1413.892`),
 but it is a smoke check only; the regression suite is the correctness evidence.
 Results will differ on other hardware and should be compared only under the same
 compiler, flags, and input sizes.
@@ -226,9 +279,9 @@ cmake -S . -B build-simd-omp  -G Ninja -DCMAKE_BUILD_TYPE=Release -DCT_ENABLE_AV
 AVX2 alone is about 1.43× the default build's matmul rate; AVX2 plus OpenMP is
 about 2.09× the default and 1.19× the OpenMP-only build. FMA changes the
 rounding of the fused multiply-add relative to the scalar loop, so results are
-not bit-identical by construction. Both SIMD builds pass the full 52-test suite,
-including the random-layout, offset-view, and PyTorch-comparison cases, under
-the existing tolerances. The checksum for the default and AVX2 builds was
+not bit-identical by construction. At that time both SIMD builds passed the
+then-current 52-test suite, including the random-layout, offset-view, and
+PyTorch-comparison cases, under the existing tolerances. The checksum for the default and AVX2 builds was
 `30920.941` in this run. An earlier `build-avx2` directory had been configured
 with OpenMP on; its numbers are excluded here because the options were not
 isolated.

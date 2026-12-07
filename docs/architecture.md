@@ -22,8 +22,9 @@ contiguous.
 ## Operators
 
 Most operators are scalar loops over logical rows. `matmul` adds cache blocking
-but is still a hand-written loop. All operators validate shapes and support
-non-contiguous inputs where the mathematical operation allows it:
+and, in the default build, a runtime-dispatched AVX2/FMA row kernel with a scalar
+fallback. All operators validate shapes and support non-contiguous inputs where
+the mathematical operation allows it:
 
 - `matmul`: 2D, or two 3D tensors with the same batch size. Inner dimensions
   must agree. Inputs may have arbitrary batch, row, and column strides; the
@@ -46,9 +47,13 @@ unchanged by blocking.
 With `CT_ENABLE_OPENMP=ON`, independent output-column tiles are distributed
 across threads. Two tasks never write the same output element, so no
 synchronization or atomic update is needed; each task owns its packed B buffer.
-The default build is single-threaded. The kernel has no SIMD intrinsics, BLAS
-call, GPU path, or autotuning; it is a cache-blocked reference loop, not a tuned
-kernel.
+The default build is single-threaded. The AVX2/FMA kernel is compiled in a
+separate translation unit and selected at runtime when the CPU supports AVX2 and
+FMA; `CT_DISABLE_AVX2=1` forces the scalar row kernel for A/B validation.
+`CT_ENABLE_AVX2=OFF`, or a compiler/target that rejects `-mavx2 -mfma`, omits
+the AVX2 unit and leaves only the scalar path. The blocking and accumulation
+order are shared between both kernels. There is no AVX-512 kernel, BLAS call,
+GPU path, or autotuning; this is a small reference kernel, not a tuned library.
 
 ## Model definition
 
@@ -134,8 +139,9 @@ the tensor count is `6 + 12 * n_layer`. See `docs/formats.md`.
 
 The training path is deliberately narrow: one sequence per step, no data loader,
 no learning-rate schedule, no gradient clipping, and no validation split. The
-repository also does not contain SIMD kernels, BLAS integration, CUDA,
-quantization, or a production tokenizer. The matrix multiplication is cache
-blocked but not a tuned kernel: there is no SIMD, no BLAS, no GPU path, and no
-autotuning. Those are separate engineering steps; the current code is a readable
-reference with numerical tests, not a training framework.
+repository also does not contain AVX-512 kernels, BLAS integration, CUDA,
+quantization, or a production tokenizer. Matrix multiplication is cache blocked
+with an optional runtime AVX2/FMA row kernel, but is not a tuned kernel: there is
+no AVX-512, no BLAS, no GPU path, and no autotuning. Those are separate
+engineering steps; the current code is a readable reference with numerical
+tests, not a training framework.

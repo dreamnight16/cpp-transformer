@@ -1,4 +1,5 @@
 #include "ct/model.h"
+#include "ct/ops.h"
 #include "ct/tensor_file.h"
 #include "ct/tokenizer.h"
 #include "ct/train.h"
@@ -157,7 +158,9 @@ int main(int argc, char** argv) {
 #else
                   << ", openmp off"
 #endif
-                  << ", hardware_threads " << std::thread::hardware_concurrency() << "\n";
+                  << ", hardware_threads " << std::thread::hardware_concurrency() << "\n"
+                  << "matmul: kernel " << ct::matmul_kernel_name() << ", avx2_supported "
+                  << (ct::matmul_avx2_supported() ? "yes" : "no") << "\n";
       }
       const int64_t size = 256;
       ct::Tensor a = ct::Tensor::zeros({size, size});

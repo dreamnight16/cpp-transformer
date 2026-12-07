@@ -11,6 +11,13 @@ namespace ct {
 // Both operands may be non-contiguous views.
 Tensor matmul(const Tensor& a, const Tensor& b);
 
+// Runtime matmul kernel selection. supported() is true only when this build
+// contains the AVX2 kernel and the CPU/OS supports AVX2+FMA. kernel_name()
+// returns "avx2" or "scalar" for the kernel selected by this process, after
+// applying CT_DISABLE_AVX2 (see docs/numerics.md).
+bool matmul_avx2_supported();
+const char* matmul_kernel_name();
+
 // Elementwise add. Dimensions are right-aligned and size-1 axes broadcast
 // against the other operand, as in NumPy and PyTorch.
 Tensor add(const Tensor& a, const Tensor& b);
