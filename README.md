@@ -37,7 +37,7 @@ The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with
 - **Autograd**: reverse-mode differentiation over a dynamically rebuilt graph, gradient accumulation through repeated `backward` calls, and an Adam optimizer with bias correction.
 - **Training**: `TrainableGPT` exposes every weight as an autograd leaf; `lm_loss` trains next-token prediction on a token sequence.
 - **Serialization**: CTF1 weight files and a small character-level vocabulary.
-- **CLI**: model inspection, generation, training, and a micro benchmark.
+- **CLI**: model inspection, generation, training, and single-size plus multi-shape micro benchmarks.
 - **Tests**: 56 tests per invocation, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, all 30 parameter gradients, randomized shape/layout checks, blocked-path multi-block and boundary shapes, BLAS eligibility/fallback and numerical comparisons, and extreme-value contracts. CTest runs the suite with default dispatch, forced scalar, and an invalid `CT_DISABLE_AVX2` value; the BLAS build must also pass all three.
 
 The default geometry is deliberately small: vocabulary 64, context 32, 2 layers, 2 heads, 32 embedding dimensions, 16 dimensions per head. The whole model has 30,656 parameters.
@@ -117,6 +117,7 @@ Generation from `build/trained.ctf` continues the corpus it memorized: `hello wo
 
 ```bash
 ./build/ct_cli bench data/tiny.ctf 20
+./build/ct_cli bench-shapes 50
 ```
 
 The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token forward pass rate; `--env` also prints the compiler, C++ standard, OpenMP state, hardware thread count, BLAS support, and the fallback matmul kernel. On an AMD Ryzen 9 9955HX3D with GCC 16.1.0, Windows 11, `-O3`, and OpenMP off, two clean builds were measured with three process runs per build (50 iterations after 3 warmups per run):
@@ -126,7 +127,26 @@ The benchmark prints a 256×256×256 matrix multiplication rate and a 32-token f
 | Default, BLAS off (runtime AVX2) | 0.893 / 0.822 / 0.793 ms | 37.55 / 40.83 / 42.31 | 0.822 ms / 40.83 |
 | `CT_ENABLE_BLAS=ON`, OpenBLAS 0.3.33 (1 thread) | 0.190 / 0.195 / 0.157 ms | 176.88 / 172.07 / 213.45 | 0.190 ms / 176.88 |
 
-All six runs produced checksum 3258.091. Each BLAS process was pinned with `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` to match the single-threaded default build; an earlier OpenBLAS default-thread exploratory run is excluded. The 32-token forward stayed in a 66k–78k tokens/s range across both builds; it is reported as context, not as a speedup claim. This is still a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
+All six runs produced checksum 3258.091. Each BLAS process was pinned with `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` to match the single-threaded default build; an earlier OpenBLAS default-thread exploratory run is excluded. The 32-token forward stayed in a 66k–78k tokens/s range across both builds; it is reported as context, not as a speedup claim. The single-size run above is a short smoke test, not a tuned kernel: see `docs/numerics.md` for raw runs, machine details, and method.
+
+#### Multi-shape benchmark
+
+`bench-shapes [iterations] [--env]` is an additive command; `bench` is unchanged. It measures four contiguous 2D shapes in one process without loading a model and reports min/median, GFLOP/s, the executed path, a checksum, and a full-output check against an independent double-precision reference. A shape is labelled `blas` only when the compiled backend and the layout predicate both accept the operands; otherwise it prints `fallback:avx2` or `fallback:scalar`. A reference relative error above `1e-4` exits 1.
+
+Same machine and builds; three processes per build, 3 warmups + 50 iterations each, BLAS pinned to one thread. `min` is the smallest of 150 samples per shape/build; `median` is the median of the three per-process medians.
+
+| Shape | Build | Path | Min ms | Median ms | GFLOP/s | Checksum |
+|-------|-------|------|--------|-----------|---------|----------|
+| 64×64×64 | Default | `fallback:avx2` | 0.0102 | 0.0136 | 38.6 | 808.946289 |
+| 64×64×64 | BLAS | `blas` | 0.0019 | 0.0040 | 131.1 | 808.946289 |
+| 128×128×128 | Default | `fallback:avx2` | 0.1051 | 0.1300 | 32.3 | 1647.018188 |
+| 128×128×128 | BLAS | `blas` | 0.0211 | 0.0355 | 118.1 | 1647.018188 |
+| 256×256×256 | Default | `fallback:avx2` | 0.6704 | 0.9003 | 37.3 | 3261.286621 |
+| 256×256×256 | BLAS | `blas` | 0.1193 | 0.1887 | 177.8 | 3261.286621 |
+| 512×512×512 | Default | `fallback:avx2` | 5.4587 | 5.8304 | 46.0 | 6633.360840 |
+| 512×512×512 | BLAS | `blas` | 1.0492 | 1.1325 | 237.0 | 6633.359375 |
+
+The 64/128/256 checksums are identical in both builds. At 512×512×512 they differ by 0.001465 (relative 2.2e-7) because AVX2 and OpenBLAS reduce floats in different orders, while both full sums stay within 1.33e-7 relative of the independent reference. The 256 data in the single-shape table above comes from a different command and is unchanged. This remains a four-shape smoke test on one machine, not a general performance claim; it does not cover 3D, non-contiguous/offset/transposed operands, AVX-512, CUDA, or MSVC. Raw runs and method: `docs/numerics.md`.
 
 ## Numerical verification
 
@@ -164,7 +184,7 @@ docs/              architecture, numeric checks, file format, reading path
 - Training is a single-sequence loop in the CLI. There is no data loader, learning-rate schedule, gradient clipping, validation split, or checkpoint resume; the project does not claim to be a training framework.
 - Character-level tokenizer only; there is no BPE or SentencePiece integration.
 - One architecture variant. Layer norm placement, position encoding, and activation are fixed and documented in `docs/architecture.md`.
-- The benchmark is a smoke test at one size, not a CPU performance study or a tuned kernel.
+- The benchmark is a smoke test at one size and at four contiguous square 2D shapes, not a CPU performance study or a tuned kernel.
 - Broadcasting materializes its result. There is no zero-stride expanded view, and the autograd graph does not broadcast.
 
 ## Contributing

@@ -303,6 +303,103 @@ claim. This remains one 256×256×256 size on one machine. It is not a general
 performance claim, and the BLAS numbers are not mixed with any other machine or
 optimization level.
 
+## Multi-shape matmul benchmark (bench-shapes, 2026-12-07)
+
+`ct_cli bench-shapes [iterations] [--env]` is an additive entry point. The
+existing `bench <model.ctf> [iterations] [--env]` command, its 256-only output,
+and its checksum definition are unchanged. In one process the new command
+measures four contiguous row-major 2D matmuls: 64×64×64, 128×128×128,
+256×256×256, and 512×512×512. Each shape gets three warm-ups and the requested
+number of measured iterations.
+
+For every shape the output line reports the smallest measured sample, the
+median, GFLOP/s computed from the median, the executed path, a first-element
+checksum, the full output sum, and the delta to an independent double-precision
+reference. The path is `blas` only when `matmul_blas_supported()` is true and
+`matmul_blas_eligible(a, b)` accepts the contiguous operands; otherwise it
+prints `fallback:avx2` or `fallback:scalar`. The process exits 1 if
+`ref_rel > 1e-4`, so a label is never enough by itself.
+
+```powershell
+cmake -S . -B out/t58-default -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build out/t58-default --parallel
+ctest --test-dir out/t58-default --output-on-failure
+./out/t58-default/ct_cli.exe bench-shapes 50 --env
+
+cmake -S . -B out/t58-blas -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  -DCT_ENABLE_BLAS=ON -DCMAKE_PREFIX_PATH=C:/A1softwave/msys2/ucrt64
+cmake --build out/t58-blas --parallel
+$env:PATH = 'C:\A1softwave\msys2\ucrt64\bin;' + $env:PATH
+$env:OPENBLAS_NUM_THREADS = '1'
+$env:OMP_NUM_THREADS = '1'
+ctest --test-dir out/t58-blas --output-on-failure
+./out/t58-blas/ct_cli.exe bench-shapes 50 --env
+```
+
+Both configurations and builds exited 0. Each CTest run reported 3/3 passed,
+and each direct `ct_tests.exe` run reported `56 tests, 0 failed`.
+
+Environment:
+
+| Item | Value |
+|------|-------|
+| CPU | AMD Ryzen 9 9955HX3D, 16 cores / 32 logical processors |
+| OS | Windows 11 |
+| Compiler | GCC 16.1.0 (MSYS2 UCRT64) |
+| Build type | Release, `-O3 -DNDEBUG` |
+| CMake / Ninja | 4.3.4 / 1.12.1 |
+| Options | `CT_ENABLE_AVX2=ON`, `CT_ENABLE_BLAS=OFF` (default) or `ON` (BLAS), `CT_ENABLE_OPENMP=OFF` |
+| Iterations | 3 warm-ups + 50 measured iterations per shape; 3 processes per build |
+| BLAS threading | `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1` |
+
+Measured per-process medians, run 1 / run 2 / run 3 (ms):
+
+| Shape | Default, BLAS off | `CT_ENABLE_BLAS=ON` (1 thread) |
+|-------|-------------------|--------------------------------|
+| 64×64×64 | 0.0148 / 0.0114 / 0.0136 | 0.0020 / 0.0040 / 0.0040 |
+| 128×128×128 | 0.1265 / 0.1300 / 0.1354 | 0.0286 / 0.0387 / 0.0355 |
+| 256×256×256 | 0.9003 / 0.8469 / 0.9168 | 0.1879 / 0.1887 / 0.1987 |
+| 512×512×512 | 5.8174 / 5.8304 / 6.3915 | 1.1281 / 1.1679 / 1.1325 |
+
+The summary table below uses the smallest measured sample across all 150
+samples per build/shape (3 processes × 50 iterations) as `min`, and the median
+of the three per-process medians as `median`. GFLOP/s is recomputed from that
+median.
+
+| Shape | Build | Path | Min ms | Median ms | GFLOP/s | Checksum |
+|-------|-------|------|--------|-----------|---------|----------|
+| 64×64×64 | Default | `fallback:avx2` | 0.0102 | 0.0136 | 38.6 | 808.946289 |
+| 64×64×64 | BLAS | `blas` | 0.0019 | 0.0040 | 131.1 | 808.946289 |
+| 128×128×128 | Default | `fallback:avx2` | 0.1051 | 0.1300 | 32.3 | 1647.018188 |
+| 128×128×128 | BLAS | `blas` | 0.0211 | 0.0355 | 118.1 | 1647.018188 |
+| 256×256×256 | Default | `fallback:avx2` | 0.6704 | 0.9003 | 37.3 | 3261.286621 |
+| 256×256×256 | BLAS | `blas` | 0.1193 | 0.1887 | 177.8 | 3261.286621 |
+| 512×512×512 | Default | `fallback:avx2` | 5.4587 | 5.8304 | 46.0 | 6633.360840 |
+| 512×512×512 | BLAS | `blas` | 1.0492 | 1.1325 | 237.0 | 6633.359375 |
+
+The per-process medians above show the run-to-run spread; the 64×64×64 cases are only a few microseconds and are the most sensitive to timer overhead. The table is one complete three-process set, not a best-of selection.
+
+These numbers are not a replacement for the single-shape `bench` table above.
+That table uses a different command, includes a 32-token forward pass, and its
+checksum `3258.091` also accumulates forward outputs; the 256 row here is not
+the same measurement.
+
+The full output sum is computed once after timing. Across the eight shape/build
+lines the largest relative difference from the independent double reference was
+`1.326e-07` (512×512×512 default), below the `1e-4` guard. The three smaller
+shapes produced identical first-element checksums in both builds. At
+512×512×512 the checksum differed by `0.001465` (relative `2.2e-7`), and the
+full sums differed by `5.79` (relative `1.76e-7`). Exact equality is not
+expected because AVX2 and OpenBLAS reduce floating-point products in different
+orders; both results are within the independent reference tolerance.
+
+Limits: one machine, one compiler, one optimization level, four contiguous
+square 2D shapes, and BLAS pinned to one thread. This benchmark does not cover
+3D, non-contiguous, offset, or transposed operands, AVX-512, CUDA, MSVC, or the
+runtime AVX2/scalar dispatch beyond the two build configurations shown. It is a
+smoke test, not a general performance claim. The BLAS executable also needs
+`libopenblas.dll` on `PATH` or next to the executable.
+
 ## Earlier benchmark history (before runtime dispatch)
 
 The benchmark is a smoke test, not a performance claim. The measurements below
