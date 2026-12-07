@@ -51,6 +51,11 @@ class Tensor {
   Tensor slice(int64_t axis, int64_t begin, int64_t end) const;
   Tensor clone() const;
 
+  // Expands singleton dimensions to `shape` following the usual right-aligned
+  // broadcasting rule. The result is a contiguous, writable copy; this is not
+  // a zero-stride view, so writing to it never aliases the source.
+  Tensor broadcast_to(const std::vector<int64_t>& shape) const;
+
  private:
   struct Buffer;
 

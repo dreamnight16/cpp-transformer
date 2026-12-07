@@ -11,6 +11,8 @@ namespace ct {
 // Both operands may be non-contiguous views.
 Tensor matmul(const Tensor& a, const Tensor& b);
 
+// Elementwise add. Dimensions are right-aligned and size-1 axes broadcast
+// against the other operand, as in NumPy and PyTorch.
 Tensor add(const Tensor& a, const Tensor& b);
 
 Tensor gelu(const Tensor& x);

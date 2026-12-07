@@ -95,8 +95,9 @@ closure accumulate into its inputs. Calling `backward` on several losses before
 The graph covers embedding lookup, linear, LayerNorm, exact GELU, matmul,
 causal attention, cross entropy, and sum. `causal_attention` differentiates the
 softmax and the value product directly instead of materializing a second
-attention implementation. There is no general-purpose broadcasting rule: every
-op checks that its operands have the shapes the model produces.
+attention implementation. `Tensor::broadcast_to` and tensor `add` implement
+right-aligned broadcasting by materializing a contiguous result; the autograd
+op nodes do not broadcast and check for the exact shapes the model produces.
 
 `lm_loss(tokens, batch)` builds next-token inputs and targets, runs the model,
 and returns mean cross entropy. `Adam` keeps first and second moment tensors for

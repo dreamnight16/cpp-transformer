@@ -27,6 +27,22 @@ void require_contiguous(const Tensor& t, const char* op) {
   if (!t.is_contiguous()) throw std::invalid_argument(std::string(op) + ": tensor must be contiguous");
 }
 
+std::vector<int64_t> broadcast_shape(const Tensor& a, const Tensor& b) {
+  const int64_t rank = std::max(a.rank(), b.rank());
+  const int64_t a_lead = rank - a.rank();
+  const int64_t b_lead = rank - b.rank();
+  std::vector<int64_t> shape(static_cast<size_t>(rank), 1);
+  for (int64_t i = 0; i < rank; ++i) {
+    const int64_t da = i < a_lead ? 1 : a.dim(i - a_lead);
+    const int64_t db = i < b_lead ? 1 : b.dim(i - b_lead);
+    if (da != db && da != 1 && db != 1) {
+      throw std::invalid_argument("add: shapes are not broadcast-compatible");
+    }
+    shape[static_cast<size_t>(i)] = std::max(da, db);
+  }
+  return shape;
+}
+
 }  // namespace
 
 Tensor matmul(const Tensor& a, const Tensor& b) {
@@ -84,12 +100,19 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
 }
 
 Tensor add(const Tensor& a, const Tensor& b) {
-  if (a.shape() != b.shape()) throw std::invalid_argument("add: shapes must match");
-  Tensor out = Tensor::zeros(a.shape());
-  const int64_t total = a.size();
-  for (int64_t i = 0; i < total; ++i) {
-    out.data()[i] = a.data()[flat_offset(a, i)] + b.data()[flat_offset(b, i)];
+  if (a.shape() == b.shape()) {
+    Tensor out = Tensor::zeros(a.shape());
+    const int64_t total = a.size();
+    for (int64_t i = 0; i < total; ++i) {
+      out.data()[i] = a.data()[flat_offset(a, i)] + b.data()[flat_offset(b, i)];
+    }
+    return out;
   }
+  const std::vector<int64_t> shape = broadcast_shape(a, b);
+  const Tensor aa = a.broadcast_to(shape);
+  const Tensor bb = b.broadcast_to(shape);
+  Tensor out = Tensor::zeros(shape);
+  for (int64_t i = 0; i < out.size(); ++i) out.data()[i] = aa.data()[i] + bb.data()[i];
   return out;
 }
 

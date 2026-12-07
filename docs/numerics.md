@@ -54,9 +54,10 @@ or behavior: every comparison first requires equal shapes and contiguous data.
 
 ## Test coverage
 
-The 35 tests cover:
+The 38 tests cover:
 
 - tensor construction, views, storage lifetime, offsets, and invalid shapes;
+- `broadcast_to` on singleton and non-contiguous dimensions, and broadcast `add` against hand-computed values;
 - matmul on contiguous, non-contiguous, and batched inputs;
 - softmax stability and fixture parity;
 - LayerNorm against the manual formula and a fixture;

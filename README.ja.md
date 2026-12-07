@@ -26,7 +26,7 @@ C++20 でスクラッチから実装した decoder-only Transformer です。一
 
 ## 実装済みの内容
 
-- **テンソル**：shape、stride、storage offset、共有所有権、および `reshape`、`transpose`、`slice` が返すビュー。
+- **テンソル**：shape、stride、storage offset、共有所有権、および `reshape`、`transpose`、`slice` が返すビュー。`broadcast_to` と二項 `add` は右寄せのブロードキャストに対応する。結果は連続コピーで、stride 0 のビューではない。
 - **演算**：行列積（2D と同一 batch の 3D、非連続入力に対応）、加算、厳密な GELU（erf 形式）、softmax、LayerNorm、Linear、平均 cross entropy。
 - **モデル**：2 層 decoder-only Transformer、pre-LN、学習可能な位置埋め込み、2 attention head、GELU feed-forward、出力 head は埋め込みと重みを共有しない。
 - **推論**：全系列 forward、KV cache による逐次 decoding、greedy 生成。
@@ -34,7 +34,7 @@ C++20 でスクラッチから実装した decoder-only Transformer です。一
 - **学習**：`TrainableGPT` は全重みを自動微分の葉ノードとして公開し、`lm_loss` が token 列の次 token 予測を学習する。
 - **シリアライズ**：CTF1 重み形式と文字単位語彙。
 - **CLI**：モデル情報、生成、学習、簡易ベンチマーク。
-- **テスト**：35 件。演算、モデル中間活性、学習損失、全 30 パラメータの勾配の PyTorch 比較を含む。
+- **テスト**：38 件。演算、モデル中間活性、学習損失、全 30 パラメータの勾配の PyTorch 比較を含む。
 
 既定の構成は意図的に小さくしています。語彙 64、コンテキスト 32、2 層、2 head、埋め込み次元 32、head あたり 16 次元、パラメータ数 30,656 です。
 
@@ -139,6 +139,7 @@ docs/              アーキテクチャ、数値検証、ファイル形式、�
 - tokenizer は文字単位のみで、BPE や SentencePiece は未対応。
 - アーキテクチャは 1 種類のみ。LayerNorm の位置、位置エンコーディング、活性化関数は固定で、`docs/architecture.md` に記載しています。
 - ベンチマークはスモークテストであり、体系的な CPU 性能評価ではありません。
+- ブロードキャストは結果を実体化する。stride 0 の拡張ビューはなく、自動微分グラフもブロードキャストしない。
 
 ## ライセンス
 

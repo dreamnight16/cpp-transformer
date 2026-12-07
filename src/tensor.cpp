@@ -193,4 +193,35 @@ Tensor Tensor::clone() const {
   return out;
 }
 
+Tensor Tensor::broadcast_to(const std::vector<int64_t>& shape) const {
+  if (shape.size() < shape_.size()) {
+    throw std::invalid_argument("broadcast_to: target rank is smaller than source rank");
+  }
+  const size_t lead = shape.size() - shape_.size();
+  std::vector<int64_t> src_shape(shape.size(), 1);
+  for (size_t i = 0; i < shape_.size(); ++i) src_shape[lead + i] = shape_[i];
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (src_shape[i] != shape[i] && src_shape[i] != 1) {
+      throw std::invalid_argument("broadcast_to: dimension " + std::to_string(i) + " cannot expand from " +
+                                  std::to_string(src_shape[i]) + " to " + std::to_string(shape[i]));
+    }
+  }
+  Tensor out = zeros(shape);
+  const int64_t total = out.size();
+  for (int64_t flat = 0; flat < total; ++flat) {
+    int64_t rem = flat;
+    int64_t src_off = 0;
+    for (int64_t d = static_cast<int64_t>(shape.size()) - 1; d >= 0; --d) {
+      const size_t axis = static_cast<size_t>(d);
+      const int64_t idx = rem % shape[axis];
+      rem /= shape[axis];
+      if (d >= static_cast<int64_t>(lead) && src_shape[axis] != 1) {
+        src_off += idx * strides_[axis - lead];
+      }
+    }
+    out.data()[flat] = data()[src_off];
+  }
+  return out;
+}
+
 }  // namespace ct

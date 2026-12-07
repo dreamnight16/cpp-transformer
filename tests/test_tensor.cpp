@@ -80,3 +80,49 @@ CT_TEST(tensor_rejects_bad_shapes) {
   Tensor t = Tensor::zeros({2, 2});
   CHECK_THROWS(t.at({2, 0}), std::out_of_range);
 }
+
+CT_TEST(tensor_broadcast_to_materializes_singleton_dims) {
+  Tensor t = Tensor::from_data({2, 1, 3}, {1, 2, 3, 4, 5, 6});
+  Tensor out = t.broadcast_to({2, 4, 3});
+  CHECK(out.shape() == std::vector<int64_t>({2, 4, 3}));
+  CHECK(out.is_contiguous());
+  CHECK(!out.is_view());
+  CHECK_NEAR(out.at({0, 0, 0}), 1.0f, 0.0f);
+  CHECK_NEAR(out.at({0, 3, 2}), 3.0f, 0.0f);
+  CHECK_NEAR(out.at({1, 3, 2}), 6.0f, 0.0f);
+  out.at({0, 0, 0}) = 99.0f;
+  CHECK_NEAR(t.at({0, 0, 0}), 1.0f, 0.0f);
+  CHECK_THROWS(t.broadcast_to({2, 2, 4}), std::invalid_argument);
+  CHECK_THROWS(t.broadcast_to({6}), std::invalid_argument);
+}
+
+CT_TEST(tensor_broadcast_to_reads_non_contiguous_source) {
+  Tensor t = Tensor::from_data({2, 3}, {0, 1, 2, 3, 4, 5});
+  Tensor tt = t.transpose(0, 1);
+  Tensor out = tt.broadcast_to({4, 3, 2});
+  CHECK(out.shape() == std::vector<int64_t>({4, 3, 2}));
+  CHECK_NEAR(out.at({2, 1, 0}), 1.0f, 0.0f);
+  CHECK_NEAR(out.at({3, 2, 1}), 5.0f, 0.0f);
+}
+
+CT_TEST(add_broadcasts_compatible_shapes) {
+  Tensor a = Tensor::from_data({2, 3}, {0, 1, 2, 3, 4, 5});
+  Tensor row = Tensor::from_data({3}, {10, 20, 30});
+  Tensor sum = add(a, row);
+  CHECK(sum.shape() == std::vector<int64_t>({2, 3}));
+  CHECK_NEAR(sum.at({0, 1}), 21.0f, 0.0f);
+  CHECK_NEAR(sum.at({1, 2}), 35.0f, 0.0f);
+
+  Tensor col = Tensor::from_data({2, 1}, {100, 200});
+  Tensor shifted = add(a, col);
+  CHECK_NEAR(shifted.at({0, 2}), 102.0f, 0.0f);
+  CHECK_NEAR(shifted.at({1, 0}), 203.0f, 0.0f);
+
+  Tensor scalar = Tensor::from_data({}, {5.0f});
+  Tensor plus_five = add(a, scalar);
+  CHECK(plus_five.shape() == std::vector<int64_t>({2, 3}));
+  CHECK_NEAR(plus_five.at({1, 1}), 9.0f, 0.0f);
+
+  Tensor incompatible = Tensor::zeros({2, 2});
+  CHECK_THROWS(add(a, incompatible), std::invalid_argument);
+}

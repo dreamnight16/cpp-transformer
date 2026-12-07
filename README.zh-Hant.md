@@ -26,7 +26,7 @@
 
 ## 已實作內容
 
-- **張量**：shape、stride、儲存位移、共享所有權，以及 `reshape`、`transpose`、`slice` 產生的視圖。
+- **張量**：shape、stride、儲存位移、共享所有權，以及 `reshape`、`transpose`、`slice` 產生的視圖。`broadcast_to` 與二元 `add` 支援右對齊廣播；廣播結果是連續副本，不是零 stride 視圖。
 - **算子**：矩陣乘（2D 與同 batch 3D，支援非連續輸入）、加法、精確 GELU（erf 形式）、softmax、LayerNorm、Linear、平均交叉熵。
 - **模型**：2 層 decoder-only Transformer，pre-LN 結構，可學習位置編碼，2 個注意力頭，GELU 前饋網路，輸出頭不共享詞嵌入權重。
 - **推理**：整段前向、KV Cache 增量解碼、貪心生成。
@@ -34,7 +34,7 @@
 - **訓練**：`TrainableGPT` 將全部權重暴露為自動微分葉節點，`lm_loss` 在 token 序列上做下一 token 預測。
 - **序列化**：CTF1 權重格式與字元級詞表。
 - **命令列**：模型資訊、生成、訓練、微基準。
-- **測試**：35 個測試，包含算子、模型中間激活、訓練損失與全部 30 個參數梯度的 PyTorch 參考對比。
+- **測試**：38 個測試，包含算子、模型中間激活、訓練損失與全部 30 個參數梯度的 PyTorch 參考對比。
 
 預設規模刻意壓小：詞表 64、上下文 32、2 層、2 頭、嵌入維度 32、每頭 16 維。全模型共 30,656 個參數。
 
@@ -139,6 +139,7 @@ docs/              架構、數值驗證、檔案格式、閱讀路徑
 - 只有字元級 Tokenizer，沒有 BPE 或 SentencePiece。
 - 只有一種結構。LayerNorm 位置、位置編碼與激活函數固定，文件見 `docs/architecture.md`。
 - 基準是冒煙測試，不是系統性的 CPU 效能研究。
+- 廣播會實際展開資料；沒有零 stride 的擴展視圖，自動微分圖也不做廣播。
 
 ## 授權
 

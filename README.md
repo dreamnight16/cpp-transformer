@@ -26,7 +26,7 @@ The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with
 
 ## What is implemented
 
-- **Tensor** with shape, strides, storage offset, shared ownership, and views from `reshape`, `transpose`, and `slice`.
+- **Tensor** with shape, strides, storage offset, shared ownership, and views from `reshape`, `transpose`, and `slice`. Right-aligned broadcasting is available through `broadcast_to` and binary `add`; broadcast results are contiguous copies, not zero-stride views.
 - **Operators**: matrix multiplication (2D and batched 3D, non-contiguous inputs allowed), add, exact GELU (erf form), softmax, layer normalization, linear, and mean cross entropy.
 - **Model**: 2-layer decoder-only Transformer, pre-layer-norm blocks, learned position embeddings, 2 attention heads, GELU feed-forward network, untied output head.
 - **Inference**: full-sequence forward, KV-cache decoding, greedy generation.
@@ -34,7 +34,7 @@ The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with
 - **Training**: `TrainableGPT` exposes every weight as an autograd leaf; `lm_loss` trains next-token prediction on a token sequence.
 - **Serialization**: CTF1 weight files and a small character-level vocabulary.
 - **CLI**: model inspection, generation, training, and a micro benchmark.
-- **Tests**: 35 tests, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, and all 30 parameter gradients.
+- **Tests**: 38 tests, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, and all 30 parameter gradients.
 
 The default geometry is deliberately small: vocabulary 64, context 32, 2 layers, 2 heads, 32 embedding dimensions, 16 dimensions per head. The whole model has 30,656 parameters.
 
@@ -148,6 +148,7 @@ docs/              architecture, numeric checks, file format, reading path
 - Character-level tokenizer only; there is no BPE or SentencePiece integration.
 - One architecture variant. Layer norm placement, position encoding, and activation are fixed and documented in `docs/architecture.md`.
 - The benchmark is a smoke test, not a CPU performance study.
+- Broadcasting materializes its result. There is no zero-stride expanded view, and the autograd graph does not broadcast.
 
 ## License
 
