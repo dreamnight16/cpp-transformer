@@ -146,6 +146,10 @@ Same machine and builds; three processes per build, 3 warmups + 50 iterations ea
 | 512×512×512 | Default | `fallback:avx2` | 5.4587 | 5.8304 | 46.0 | 6633.360840 |
 | 512×512×512 | BLAS | `blas` | 1.0492 | 1.1325 | 237.0 | 6633.359375 |
 
+![Multi-shape float32 matmul benchmark: AVX2 fallback versus OpenBLAS](docs/bench-shapes.png)
+
+*Median wall time (log scale) and throughput for four contiguous float32 matmuls. Each bar is the median of three per-process medians on the machine above; raw runs and method are in `docs/numerics.md`.*
+
 The 64/128/256 checksums are identical in both builds. At 512×512×512 they differ by 0.001465 (relative 2.2e-7) because AVX2 and OpenBLAS reduce floats in different orders, while both full sums stay within 1.33e-7 relative of the independent reference. The 256 data in the single-shape table above comes from a different command and is unchanged. This remains a four-shape smoke test on one machine, not a general performance claim; it does not cover 3D, non-contiguous/offset/transposed operands, AVX-512, CUDA, or MSVC. Raw runs and method: `docs/numerics.md`.
 
 ## Numerical verification
