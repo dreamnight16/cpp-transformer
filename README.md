@@ -4,9 +4,9 @@
 
 # cpp-transformer
 
-A decoder-only Transformer implemented from scratch in C++20, small enough to read in one sitting and checked numerically against PyTorch.
+A decoder-only Transformer implemented from scratch in C++20 without a deep-learning framework. It covers strided tensors, causal self-attention, layer normalization, GELU, a key/value cache, greedy decoding, reverse-mode autograd, Adam, and a single-sequence training loop. Numerical results are checked layer by layer against an independent PyTorch reference.
 
-The project exists to make the mechanics of a GPT-style model explicit: strided tensors, attention with a causal mask, layer normalization, GELU, greedy decoding, and a key/value cache. There is no deep learning framework underneath. The repository contains inference and a small reverse-mode autograd path used by the training loop.
+The default geometry (vocabulary 64, context 32, 2 layers, 2 heads, embedding width 32, 30,656 parameters) is chosen so the full implementation and test suite can be read and rebuilt without external data. It is a reference implementation and test bed, not a training framework or a performance library.
 
 ![Architecture: the CLI, tests, and PyTorch exporter consume one C++ library built from tensor, operator, model, and autograd layers; checked-in fixtures and benchmark runs provide the evidence](docs/architecture.png)
 
@@ -41,6 +41,56 @@ The checked-in `data/tiny.ctf` weights are randomly initialized. Generation with
 - **Tests**: 56 tests per invocation, including PyTorch reference comparisons for operators, intermediate model activations, the training loss, all 30 parameter gradients, randomized shape/layout checks, blocked-path multi-block and boundary shapes, BLAS eligibility/fallback and numerical comparisons, and extreme-value contracts. CTest runs the suite with default dispatch, forced scalar, and an invalid `CT_DISABLE_AVX2` value; the BLAS build must also pass all three.
 
 The default geometry is deliberately small: vocabulary 64, context 32, 2 layers, 2 heads, 32 embedding dimensions, 16 dimensions per head. The whole model has 30,656 parameters.
+
+## Design decisions and trade-offs
+
+The implementation favors explicit layout and short, inspectable paths over throughput and generality. The choices below are visible in the source and are also recorded in [docs/architecture.md](docs/architecture.md).
+
+| Decision | Reason | Cost / limit | Source |
+|----------|--------|--------------|--------|
+| Tensor storage is a shared buffer with shape, strides, and offset; views share storage and `broadcast_to` materializes a copy. | Strides are visible to operators and tests; copying or broadcasting is always explicit. | No zero-stride expanded views; `reshape` requires contiguous input; the autograd graph does not broadcast. | `include/ct/tensor.h`, `src/tensor.cpp` |
+| The model uses pre-LN blocks, a fused `3 * n_embd` QKV projection, learned position embeddings, and an untied output head. | One projection per block keeps the forward graph small; the block structure follows the GPT-2 style described in `docs/architecture.md`. | One block design; there are no alternative norm, activation, or position-encoding variants. | `src/model.cpp` (`GPTModel::forward`, `GPTModel::attention`) |
+| Attention computes each query row directly with a prefix loop (`j < past + t + 1`) and a per-row softmax. | The causal mask is encoded by the loop bound, so no causal score matrix is materialized. | Scalar loops over batch, time, and heads; no batched or fused attention kernel. | `src/model.cpp` (`GPTModel::attention`), `src/autograd.cpp` (`causal_attention`) |
+| Inference and training have separate forward paths: `GPTModel::forward` uses an optional KV cache, while `TrainableGPT::forward` rebuilds a reverse-mode graph on every call. | Inference stays small and cache-aware; training gets custom backward functions without graph bookkeeping in the inference path. | Model math is expressed twice; training does not use the KV cache and allocates graph nodes per step. | `src/model.cpp`, `src/train.cpp`, `src/autograd.cpp` |
+| The KV cache stores per-layer keys and values as `[batch, max_len, n_embd]` and tracks a shared sequence length. | Appending a token or a continuation prefix writes directly into the cache; cached and uncached forward passes are compared in `tests/test_cache.cpp`. | Fixed cache capacity; greedy generation uses batch size 1; no beam search or batched sampling. | `include/ct/model.h` (`KVCache`), `src/model.cpp` |
+| Matrix multiplication tries CBLAS for eligible contiguous operands, then falls back to a cache-blocked kernel (runtime AVX2/FMA or scalar) with optional OpenMP over independent output tiles. | Dense contiguous cases can use an optimized BLAS; every other layout keeps a portable path that is checked against scalar results. | Non-contiguous, offset, and transposed operands cannot use BLAS; AVX2 runs only on AVX2/FMA machines, with scalar fallback; no AVX-512 or CUDA. | `src/ops.cpp`, `src/matmul_blocked.h`, `src/ops_avx2.cpp` |
+| The CLI training loop minimizes mean cross entropy over shifted tokens with Adam bias correction on one sequence per step. | The objective and optimizer are enough to check gradients end to end against PyTorch and to overfit the demo corpus. | No data loader, learning-rate schedule, gradient clipping, validation split, or checkpoint resume. | `src/train.cpp` (`lm_loss`, `Adam`) |
+| Checkpoints use the repository's CTF1 tensor file and a character vocabulary. | Fixtures and trained weights stay inspectable without pickle or framework-specific serialization. | Not interoperable with framework checkpoints; the tokenizer is character-level only. | `src/tensor_file.cpp`, `src/tokenizer.cpp`, `docs/formats.md` |
+
+## Source map
+
+| Area | Files and entry points |
+|------|------------------------|
+| Tensor and views | `include/ct/tensor.h`, `src/tensor.cpp` — `ct::Tensor` (`from_data`, `reshape`, `transpose`, `slice`, `clone`, `broadcast_to`) |
+| Operators and dispatch | `include/ct/ops.h`, `src/ops.cpp` — `ct::matmul`, `ct::matmul_avx2_supported`, `ct::matmul_kernel_name`, `ct::matmul_blas_eligible`, `ct::softmax`, `ct::layer_norm`, `ct::gelu`, `ct::linear`, `ct::cross_entropy` |
+| Blocked matmul and SIMD | `src/matmul_blocked.h` (`ct::detail::matmul_blocked`, `kMatmulNBlock = 64`, `kMatmulKBlock = 128`), `src/ops_avx2.cpp` (`matmul_blocked_avx2`) |
+| Inference model and KV cache | `include/ct/model.h`, `src/model.cpp` — `ct::GPTModel::forward`, `ct::GPTModel::attention` (private), `ct::KVCache`, `ct::generate_greedy` |
+| Reverse-mode autograd | `include/ct/autograd.h`, `src/autograd.cpp` — `ct::Node`, `ct::backward`, `ct::causal_attention`, `ct::embedding` |
+| Training | `include/ct/train.h`, `src/train.cpp` — `ct::TrainableGPT` (`forward`, `lm_loss`, `to_weights`, `parameters`), `ct::Adam` |
+| Checkpoint file and tokenizer | `include/ct/tensor_file.h`, `src/tensor_file.cpp`, `include/ct/tokenizer.h`, `src/tokenizer.cpp` — `ct::read_tensor_file`, `ct::write_tensor_file`, `ct::CharTokenizer` |
+| CLI, tests, reference | `tools/main.cpp`; `tests/test_tensor.cpp`, `tests/test_ops.cpp`, `tests/test_model.cpp`, `tests/test_cache.cpp`, `tests/test_train.cpp`, `tests/test_numerics.cpp`; `tools/export_reference.py` |
+
+## Minimal library example
+
+The CMake target `ct` exposes the public headers under `include/`. After building, link a program against `libct` in the build directory (`ct.lib` with MSVC):
+
+```cpp
+#include "ct/model.h"
+#include "ct/tokenizer.h"
+
+#include <iostream>
+
+int main() {
+  const ct::GPTModel model = ct::GPTModel::load("data/tiny.ctf");
+  const ct::CharTokenizer tokenizer("data/vocab.txt");
+  const std::vector<int64_t> output =
+      ct::generate_greedy(model, tokenizer.encode("Hello"), 8);
+  std::cout << tokenizer.decode(output) << "\n";
+  return 0;
+}
+```
+
+Run the program from the repository root so the relative fixture paths resolve. With GCC, the example above links with `g++ -std=c++20 -Iinclude example.cpp build/libct.a -o example` and prints `Hellolu6hOoHe`, matching the CLI for the checked-in random weights. For lower-level use, include `ct/tensor.h` or `ct/ops.h`; for training, `ct/train.h` exposes `TrainableGPT` and `Adam`. The full public API is in `include/ct/`.
 
 ## Quick start
 
@@ -169,6 +219,25 @@ python tools/export_reference.py
 ```
 
 The reference implementation also checks its own full-sequence result against token-by-token KV-cache decoding; the two differ by less than `1e-7`. The training fixture reports loss `4.181695`, and the C++ loss and all 30 parameter gradients match it within the tolerances in `docs/numerics.md`. LayerNorm with a non-uniform scale is additionally checked by central differences in the C++ test suite.
+
+CTest runs the default, forced-scalar, and invalid-`CT_DISABLE_AVX2` cases; the optional BLAS configuration has its own build and CTest run and is not part of the default invocation. The benchmark tables in this README and in `docs/numerics.md` are recorded measurements on the stated machine, not checks performed by CTest.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md) — module boundaries, tensor and model shapes, attention and KV-cache mechanics, autograd and training path.
+- [docs/numerics.md](docs/numerics.md) — PyTorch fixture coverage, tolerances, dispatch checks, and raw benchmark runs with method.
+- [docs/formats.md](docs/formats.md) — CTF1 tensor/weight format and vocabulary format.
+- [docs/learning-path.md](docs/learning-path.md) — reading order, code questions, and the remaining implementation ideas.
+
+## Open questions and next steps
+
+These are not implemented; they are reasonable next checks or extensions, not claims:
+
+- Measure where time goes in cached decoding (the attention prefix loop versus matrix multiplication) before optimizing further.
+- Extend autograd to broadcasting and compare longer-context training against the current explicit-loop implementation.
+- Add batched sampling or beam search and verify the KV cache beyond the current greedy batch-1 path.
+- Add a data loader and learning-rate schedule, then check whether the training loop generalizes beyond the 32-token overfit demo.
+- Evaluate an AVX-512 or CUDA matmul path and quantization against the existing scalar and PyTorch references; neither exists today.
 
 ## Layout
 

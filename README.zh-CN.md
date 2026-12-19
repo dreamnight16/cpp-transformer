@@ -4,9 +4,9 @@
 
 # cpp-transformer
 
-一个用 C++20 从零实现的 decoder-only Transformer。规模小到可以一次读完，数值结果与 PyTorch 逐层对拍。
+一个不依赖深度学习框架、用 C++20 从零实现的 decoder-only Transformer。它覆盖带 stride 的张量、因果自注意力、LayerNorm、GELU、KV Cache、贪心解码、反向模式自动微分、Adam 和单序列训练循环；数值结果与独立的 PyTorch 参考实现逐层对拍。
 
-这个项目的目的是把 GPT 类模型的机制摊开：带 stride 的张量、因果 mask 的注意力、LayerNorm、GELU、贪心解码、KV Cache，以及一个小型反向模式自动微分与训练循环。底层没有深度学习框架。
+默认配置（词表 64、上下文 32、2 层、2 头、嵌入维度 32、共 30,656 个参数）被刻意压小，使完整实现与测试不依赖外部数据即可阅读和重建。它是参考实现与测试床，不是训练框架或性能库。
 
 ![架构图：命令行、测试与 PyTorch 导出器共用同一个 C++ 库，库内分为张量、算子、模型与自动微分层；固定数据与基准输出提供证据](docs/architecture.png)
 
@@ -41,6 +41,56 @@
 - **测试**：每次调用 56 个测试，包含算子、模型中间激活、训练损失和全部 30 个参数梯度的 PyTorch 参考对比，以及随机 shape/布局检查、分块路径的多块与边界形状检查、BLAS 路径的资格/回退与数值对比和极值契约检查。CTest 会以默认派发、强制标量以及非法 `CT_DISABLE_AVX2` 值各运行一次同一套测试；BLAS 构建也必须通过这三组测试。
 
 默认规模是刻意压小的：词表 64，上下文 32，2 层，2 头，嵌入维度 32，每头 16 维。全模型共 30,656 个参数。
+
+## 设计决策与取舍
+
+实现优先选择显式布局和短小、可检查的路径，而不是吞吐与通用性。下列选择都能在源码中看到，也记录在 [docs/architecture.md](docs/architecture.md)。
+
+| 决策 | 原因 | 代价 / 限制 | 源码 |
+|------|------|-------------|------|
+| 张量存储是带 shape、stride 和偏移的共享缓冲区；视图共享存储，`broadcast_to` 生成连续副本。 | stride 对算子和测试可见；复制或广播始终显式发生。 | 没有零 stride 的扩展视图；`reshape` 要求输入连续；自动微分图不做广播。 | `include/ct/tensor.h`、`src/tensor.cpp` |
+| 模型采用 pre-LN block、融合的 `3 * n_embd` QKV 投影、可学习位置编码和不共享权重的输出头。 | 每个 block 只做一次 QKV 投影，前向图保持较小；block 结构沿用 `docs/architecture.md` 所述的 GPT-2 风格。 | 只有一种 block 设计；没有其他归一化、激活函数或位置编码变体。 | `src/model.cpp`（`GPTModel::forward`、`GPTModel::attention`） |
+| 注意力对每个 query 行用前缀循环（`j < past + t + 1`）和逐行 softmax 直接计算。 | 因果 mask 由循环上界表达，不物化因果分数矩阵。 | batch、时间、头三层标量循环；没有批处理或融合注意力 kernel。 | `src/model.cpp`（`GPTModel::attention`）、`src/autograd.cpp`（`causal_attention`） |
+| 推理与训练使用两套前向路径：`GPTModel::forward` 可选 KV Cache，`TrainableGPT::forward` 每次调用重建反向图。 | 推理路径保持小且感知缓存；训练可以得到自定义反向函数，推理路径不承担计算图记录。 | 模型数学写了两遍；训练不使用 KV Cache，每步都分配图节点。 | `src/model.cpp`、`src/train.cpp`、`src/autograd.cpp` |
+| KV Cache 按层以 `[batch, max_len, n_embd]` 保存 key 和 value，并维护共享序列长度。 | 追加 token 或续写前缀时直接写入缓存；`tests/test_cache.cpp` 比较带缓存与无缓存前向。 | 缓存容量固定；贪心生成只用 batch 1；没有 beam search 或批采样。 | `include/ct/model.h`（`KVCache`）、`src/model.cpp` |
+| 矩阵乘对满足条件的连续输入先尝试 CBLAS，否则回退到缓存分块 kernel（运行时选择 AVX2/FMA 或标量），并可对独立输出分块启用 OpenMP。 | 稠密连续输入可用优化 BLAS；其他布局保留可移植路径，并与标量结果对拍。 | 非连续、带偏移和转置输入不能使用 BLAS；AVX2 只在支持 AVX2/FMA 的机器上启用并回退标量；没有 AVX-512 或 CUDA。 | `src/ops.cpp`、`src/matmul_blocked.h`、`src/ops_avx2.cpp` |
+| 命令行训练循环对移位后的 token 最小化平均交叉熵，使用带偏差修正的 Adam，每步一条序列。 | 目标函数与优化器足以与 PyTorch 做端到端梯度对拍，并过拟合演示语料。 | 没有数据加载器、学习率调度、梯度裁剪、验证集或断点续训。 | `src/train.cpp`（`lm_loss`、`Adam`） |
+| 检查点使用仓库自有的 CTF1 张量文件与字符词表。 | 固定数据与训练权重无需 pickle 或框架专用序列化即可检查。 | 不与框架检查点互通；Tokenizer 只支持字符级。 | `src/tensor_file.cpp`、`src/tokenizer.cpp`、`docs/formats.md` |
+
+## 源码入口
+
+| 领域 | 文件与入口 |
+|------|-----------|
+| 张量与视图 | `include/ct/tensor.h`、`src/tensor.cpp` — `ct::Tensor`（`from_data`、`reshape`、`transpose`、`slice`、`clone`、`broadcast_to`） |
+| 算子与派发 | `include/ct/ops.h`、`src/ops.cpp` — `ct::matmul`、`ct::matmul_avx2_supported`、`ct::matmul_kernel_name`、`ct::matmul_blas_eligible`、`ct::softmax`、`ct::layer_norm`、`ct::gelu`、`ct::linear`、`ct::cross_entropy` |
+| 分块矩阵乘与 SIMD | `src/matmul_blocked.h`（`ct::detail::matmul_blocked`、`kMatmulNBlock = 64`、`kMatmulKBlock = 128`）、`src/ops_avx2.cpp`（`matmul_blocked_avx2`） |
+| 推理模型与 KV Cache | `include/ct/model.h`、`src/model.cpp` — `ct::GPTModel::forward`、`ct::GPTModel::attention`（私有）、`ct::KVCache`、`ct::generate_greedy` |
+| 反向模式自动微分 | `include/ct/autograd.h`、`src/autograd.cpp` — `ct::Node`、`ct::backward`、`ct::causal_attention`、`ct::embedding` |
+| 训练 | `include/ct/train.h`、`src/train.cpp` — `ct::TrainableGPT`（`forward`、`lm_loss`、`to_weights`、`parameters`）、`ct::Adam` |
+| 检查点文件与 Tokenizer | `include/ct/tensor_file.h`、`src/tensor_file.cpp`、`include/ct/tokenizer.h`、`src/tokenizer.cpp` — `ct::read_tensor_file`、`ct::write_tensor_file`、`ct::CharTokenizer` |
+| 命令行、测试与参考导出 | `tools/main.cpp`；`tests/test_tensor.cpp`、`tests/test_ops.cpp`、`tests/test_model.cpp`、`tests/test_cache.cpp`、`tests/test_train.cpp`、`tests/test_numerics.cpp`；`tools/export_reference.py` |
+
+## 最小库示例
+
+CMake 目标 `ct` 暴露 `include/` 下的公共头文件。构建后把程序链接到构建目录中的 `libct`（MSVC 为 `ct.lib`）：
+
+```cpp
+#include "ct/model.h"
+#include "ct/tokenizer.h"
+
+#include <iostream>
+
+int main() {
+  const ct::GPTModel model = ct::GPTModel::load("data/tiny.ctf");
+  const ct::CharTokenizer tokenizer("data/vocab.txt");
+  const std::vector<int64_t> output =
+      ct::generate_greedy(model, tokenizer.encode("Hello"), 8);
+  std::cout << tokenizer.decode(output) << "\n";
+  return 0;
+}
+```
+
+请从仓库根目录运行，以便相对固定数据路径可以解析。使用 GCC 时，上述示例以 `g++ -std=c++20 -Iinclude example.cpp build/libct.a -o example` 链接，对仓库内的随机权重输出 `Hellolu6hOoHe`，与命令行一致。更低层可直接包含 `ct/tensor.h` 或 `ct/ops.h`；训练使用 `ct/train.h` 中的 `TrainableGPT` 与 `Adam`。完整公共 API 位于 `include/ct/`。
 
 ## 快速开始
 
@@ -160,6 +210,25 @@ python tools/export_reference.py
 ```
 
 参考实现内部还会比较整段前向与逐 token KV Cache 解码，两者最大差小于 `1e-7`。训练固定数据的损失为 `4.181695`，C++ 的损失和全部 30 个参数梯度都在 `docs/numerics.md` 所列容差内。LayerNorm 的非均匀缩放还另外用中心差分在 C++ 测试中检查。
+
+CTest 分别以默认派发、强制标量和非法 `CT_DISABLE_AVX2` 值运行测试；可选的 BLAS 配置有独立的构建与 CTest 运行，不包含在默认调用中。本 README 与 `docs/numerics.md` 中的基准表是所述机器上的记录测量，不是 CTest 执行的检查。
+
+## 文档
+
+- [docs/architecture.md](docs/architecture.md) — 模块边界、张量与模型 shape、注意力与 KV Cache 机制、自动微分和训练路径。
+- [docs/numerics.md](docs/numerics.md) — PyTorch 固定数据覆盖范围、容差、派发检查，以及带方法的原始基准运行。
+- [docs/formats.md](docs/formats.md) — CTF1 张量/权重格式与词表格式。
+- [docs/learning-path.md](docs/learning-path.md) — 阅读顺序、代码问题与剩余实现思路。
+
+## 待探索问题与后续步骤
+
+以下都未实现，是后续可做的检查或扩展，不是现有能力：
+
+- 先测清带缓存解码的时间花在哪里（注意力前缀循环还是矩阵乘），再继续优化。
+- 把自动微分扩展到广播，并与当前显式循环实现对比更长上下文的训练。
+- 增加批采样或 beam search，并在当前贪心 batch 1 路径之外验证 KV Cache。
+- 增加数据加载器与学习率调度，再检查训练循环能否超越 32 token 过拟合演示。
+- 评估 AVX-512 或 CUDA 矩阵乘路径与量化，并与现有标量及 PyTorch 参考对比；这些目前都不存在。
 
 ## 目录结构
 

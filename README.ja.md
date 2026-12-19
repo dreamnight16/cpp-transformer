@@ -4,9 +4,9 @@
 
 # cpp-transformer
 
-C++20 でスクラッチから実装した decoder-only Transformer です。一息で読み切れる規模に保ち、数値は PyTorch と層ごとに比較しています。
+C++20 でスクラッチから実装した decoder-only Transformer です。深層学習フレームワークには依存しません。ストライド付きテンソル、因果マスク付き self-attention、layer normalization、GELU、key/value cache、greedy decoding、逆方向自動微分、Adam、単一系列の学習ループを実装し、数値結果は独立した PyTorch 参照実装と層ごとに比較しています。
 
-目的は GPT 系モデルの仕組みを隠さずに示すことです。ストライド付きテンソル、因果マスク付き attention、LayerNorm、GELU、greedy decoding、KV cache、そして小規模な逆方向自動微分と学習ループを、深層学習フレームワークなしで実装しています。
+既定の構成（語彙 64、コンテキスト 32、2 層、2 head、埋め込み次元 32、パラメータ数 30,656）は、外部データなしで実装全体とテストスイートを読み、再構築できるよう意図的に小さくしています。参照実装とテストベッドであり、学習フレームワークや性能ライブラリではありません。
 
 ![アーキテクチャ図：CLI、テスト、PyTorch エクスポーターが単一の C++ ライブラリを共有し、ライブラリはテンソル、演算、モデル、自動微分の層で構成される。固定データとベンチマーク実行が根拠となる](docs/architecture.png)
 
@@ -41,6 +41,56 @@ C++20 でスクラッチから実装した decoder-only Transformer です。一
 - **テスト**：1 回の実行で 56 件。演算、モデル中間活性、学習損失、全 30 パラメータの勾配の PyTorch 比較に加え、ランダムな shape・レイアウトの検査、ブロック経路の複数ブロックと境界形状の検査、BLAS 経路の適用判定・フォールバック・数値比較、極値の契約検査を含む。CTest は既定のディスパッチ、強制スカラー、不正な `CT_DISABLE_AVX2` 値の 3 通りで同じスイートを実行する。BLAS ビルドでもこの 3 通りをすべて通す必要がある。
 
 既定の構成は意図的に小さくしています。語彙 64、コンテキスト 32、2 層、2 head、埋め込み次元 32、head あたり 16 次元、パラメータ数 30,656 です。
+
+## 設計上の判断とトレードオフ
+
+実装はスループットや汎用性より、明示的なレイアウトと短く検証可能な経路を優先しています。以下の選択はソースから確認でき、[docs/architecture.md](docs/architecture.md) にも記載しています。
+
+| 判断 | 理由 | コスト / 制限 | ソース |
+|------|------|---------------|--------|
+| テンソル storage は shape、stride、offset を持つ共有バッファ。ビューは storage を共有し、`broadcast_to` はコピーを実体化する。 | stride が演算とテストから見える。コピーやブロードキャストは常に明示的。 | stride 0 の拡張ビューはない。`reshape` は連続入力を要求し、自動微分グラフはブロードキャストしない。 | `include/ct/tensor.h`、`src/tensor.cpp` |
+| モデルは pre-LN ブロック、融合した `3 * n_embd` QKV 射影、学習可能な位置埋め込み、重みを共有しない出力 head を使う。 | 各ブロックの QKV 射影は 1 回で済み、forward グラフを小さく保てる。ブロック構造は `docs/architecture.md` に記載の GPT-2 方式に従う。 | ブロック設計は 1 種類。norm、活性化関数、位置エンコーディングの別バージョンはない。 | `src/model.cpp`（`GPTModel::forward`、`GPTModel::attention`） |
+| attention は各 query 行を prefix ループ（`j < past + t + 1`）と行ごとの softmax で直接計算する。 | 因果マスクはループ上限で表現し、因果スコア行列を実体化しない。 | batch、時間、head の 3 重スカラーループ。バッチ化や融合 attention kernel はない。 | `src/model.cpp`（`GPTModel::attention`）、`src/autograd.cpp`（`causal_attention`） |
+| 推論と学習は別の forward 経路を持つ：`GPTModel::forward` は任意で KV cache を使い、`TrainableGPT::forward` は呼び出しごとに逆方向グラフを再構築する。 | 推論は小さく cache を意識した経路のまま。学習は推論経路にグラフ管理を持ち込まず独自の逆方向関数を使える。 | モデルの数式が 2 か所に現れる。学習は KV cache を使わず、ステップごとにグラフノードを割り当てる。 | `src/model.cpp`、`src/train.cpp`、`src/autograd.cpp` |
+| KV cache は層ごとの key と value を `[batch, max_len, n_embd]` で保持し、共有の系列長を管理する。 | token の追加や prefix の続きはキャッシュへ直接書き込む。`tests/test_cache.cpp` でキャッシュあり/なしの forward を比較する。 | キャッシュ容量は固定。greedy 生成は batch 1 のみで、beam search やバッチサンプリングはない。 | `include/ct/model.h`（`KVCache`）、`src/model.cpp` |
+| 行列積は条件を満たす連続入力で CBLAS を試し、次にキャッシュブロック化カーネル（実行時の AVX2/FMA またはスカラー）へフォールバックする。独立した出力タイルには任意で OpenMP を使う。 | 密で連続な入力は最適化 BLAS を使える。その他のレイアウトは移植性のある経路を保ち、スカラー結果と比較する。 | 非連続、オフセット付き、転置入力は BLAS を使えない。AVX2 は AVX2/FMA 対応機でのみ有効でスカラーへフォールバックする。AVX-512 や CUDA はない。 | `src/ops.cpp`、`src/matmul_blocked.h`、`src/ops_avx2.cpp` |
+| CLI の学習ループは 1 ステップにつき 1 系列で、シフトした token の平均 cross entropy を最小化し、バイアス補正付き Adam を使う。 | 目的関数と最適化器だけで PyTorch との勾配の端から端までの比較とデモコーパスへの過適合を確認できる。 | データローダ、学習率スケジュール、勾配クリッピング、検証分割、チェックポイント再開はない。 | `src/train.cpp`（`lm_loss`、`Adam`） |
+| チェックポイントはリポジトリ独自の CTF1 テンソルファイルと文字語彙を使う。 | 固定データと学習後の重みを pickle やフレームワーク固有のシリアライズなしで検査できる。 | フレームワークのチェックポイントとは相互運用できない。tokenizer は文字単位のみ。 | `src/tensor_file.cpp`、`src/tokenizer.cpp`、`docs/formats.md` |
+
+## ソースマップ
+
+| 領域 | ファイルと入口 |
+|------|----------------|
+| テンソルとビュー | `include/ct/tensor.h`、`src/tensor.cpp` — `ct::Tensor`（`from_data`、`reshape`、`transpose`、`slice`、`clone`、`broadcast_to`） |
+| 演算とディスパッチ | `include/ct/ops.h`、`src/ops.cpp` — `ct::matmul`、`ct::matmul_avx2_supported`、`ct::matmul_kernel_name`、`ct::matmul_blas_eligible`、`ct::softmax`、`ct::layer_norm`、`ct::gelu`、`ct::linear`、`ct::cross_entropy` |
+| ブロック化行列積と SIMD | `src/matmul_blocked.h`（`ct::detail::matmul_blocked`、`kMatmulNBlock = 64`、`kMatmulKBlock = 128`）、`src/ops_avx2.cpp`（`matmul_blocked_avx2`） |
+| 推論モデルと KV cache | `include/ct/model.h`、`src/model.cpp` — `ct::GPTModel::forward`、`ct::GPTModel::attention`（private）、`ct::KVCache`、`ct::generate_greedy` |
+| 逆方向自動微分 | `include/ct/autograd.h`、`src/autograd.cpp` — `ct::Node`、`ct::backward`、`ct::causal_attention`、`ct::embedding` |
+| 学習 | `include/ct/train.h`、`src/train.cpp` — `ct::TrainableGPT`（`forward`、`lm_loss`、`to_weights`、`parameters`）、`ct::Adam` |
+| チェックポイントファイルと tokenizer | `include/ct/tensor_file.h`、`src/tensor_file.cpp`、`include/ct/tokenizer.h`、`src/tokenizer.cpp` — `ct::read_tensor_file`、`ct::write_tensor_file`、`ct::CharTokenizer` |
+| CLI、テスト、参照実装 | `tools/main.cpp`；`tests/test_tensor.cpp`、`tests/test_ops.cpp`、`tests/test_model.cpp`、`tests/test_cache.cpp`、`tests/test_train.cpp`、`tests/test_numerics.cpp`；`tools/export_reference.py` |
+
+## 最小ライブラリ例
+
+CMake ターゲット `ct` は `include/` の公開ヘッダを公開します。ビルド後、プログラムをビルドディレクトリの `libct`（MSVC では `ct.lib`）にリンクします：
+
+```cpp
+#include "ct/model.h"
+#include "ct/tokenizer.h"
+
+#include <iostream>
+
+int main() {
+  const ct::GPTModel model = ct::GPTModel::load("data/tiny.ctf");
+  const ct::CharTokenizer tokenizer("data/vocab.txt");
+  const std::vector<int64_t> output =
+      ct::generate_greedy(model, tokenizer.encode("Hello"), 8);
+  std::cout << tokenizer.decode(output) << "\n";
+  return 0;
+}
+```
+
+相対的な固定データパスを解決するため、リポジトリのルートから実行してください。GCC では上の例を `g++ -std=c++20 -Iinclude example.cpp build/libct.a -o example` でリンクでき、リポジトリ内のランダム重みに対して CLI と同じ `Hellolu6hOoHe` を出力します。低水準では `ct/tensor.h` や `ct/ops.h` を直接 include できます。学習には `ct/train.h` の `TrainableGPT` と `Adam` があります。公開 API 全体は `include/ct/` にあります。
 
 ## クイックスタート
 
@@ -160,6 +210,25 @@ python tools/export_reference.py
 ```
 
 参照実装は内部で全系列 forward と逐次 KV cache decoding も比較し、最大差が `1e-7` 未満であることを確認します。学習用固定データの損失は `4.181695` で、C++ の損失と全 30 パラメータの勾配は `docs/numerics.md` の許容差内で一致します。非一様な scale を持つ LayerNorm は、C++ テストで中心差分により別途確認しています。
+
+CTest は既定のディスパッチ、強制スカラー、不正な `CT_DISABLE_AVX2` 値の 3 通りを実行します。任意の BLAS 構成は独自のビルドと CTest 実行を持ち、既定の実行には含まれません。この README と `docs/numerics.md` のベンチマーク表は、記載したマシンで記録した測定値であり、CTest が実行する検査ではありません。
+
+## ドキュメント
+
+- [docs/architecture.md](docs/architecture.md) — モジュール境界、テンソルとモデルの shape、attention と KV cache の仕組み、自動微分と学習の経路。
+- [docs/numerics.md](docs/numerics.md) — PyTorch 固定データの範囲、許容誤差、ディスパッチ検査、生のベンチマーク実行と方法。
+- [docs/formats.md](docs/formats.md) — CTF1 テンソル/重み形式と語彙形式。
+- [docs/learning-path.md](docs/learning-path.md) — 読む順序、コードの疑問、残された実装のアイデア。
+
+## 未解決の問いと次のステップ
+
+以下は未実装であり、妥当な次の確認や拡張の候補であって、実装済みの主張ではありません：
+
+- 最適化の前に、キャッシュ付き decoding の時間がどこにあるか（attention の prefix ループか行列積か）を計測する。
+- 自動微分をブロードキャストへ拡張し、より長いコンテキストの学習を現在の明示的ループ実装と比較する。
+- バッチサンプリングや beam search を追加し、現在の greedy batch 1 経路の外で KV cache を検証する。
+- データローダと学習率スケジュールを追加し、学習ループが 32 token の過適合デモを超えて汎化するか確認する。
+- AVX-512 や CUDA の行列積経路と量子化を、既存のスカラーおよび PyTorch 参照と比較して評価する。どちらも現時点で存在しない。
 
 ## ディレクトリ構成
 
